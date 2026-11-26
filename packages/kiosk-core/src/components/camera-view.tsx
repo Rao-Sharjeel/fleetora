@@ -24,8 +24,30 @@ import {
   type FocusRequest,
 } from "../lib/camera-controls";
 
+/**
+ * What the capture had to work with, for the odometer tester.
+ *
+ * None of the flows use this — they only need the frame. It exists because
+ * "the odometer doesn't work on this phone" is a claim about the photo, and
+ * answering it needs the numbers behind the photo: whether focus converged,
+ * which candidate won and by how much. Optional third argument so the six
+ * flow capture screens are untouched.
+ */
+export interface CaptureDiagnostics {
+  /** Which candidate won: the camera's photo pipeline, or the preview burst. */
+  source: "still" | "burst";
+  /** Contrast-normalised sharpness of the winning frame — see FOCUS_FLOOR. */
+  focusScore: number;
+  /** Whether autofocus plateaued, rather than the deadline arriving first. */
+  focusSettled: boolean;
+  /** How long the capture spent waiting for focus (ms). */
+  focusWaitMs: number;
+  /** Every candidate's score, so the still can be compared with the burst. */
+  candidates: { source: "still" | "burst"; width: number; height: number; score: number }[];
+}
+
 interface CameraViewProps {
-  onCapture: (canvas: HTMLCanvasElement, dataUrl: string) => void;
+  onCapture: (canvas: HTMLCanvasElement, dataUrl: string, diagnostics?: CaptureDiagnostics) => void;
   /** "frame" = dashed box for scanning a card/QR; "photo" = plain rounded
    * viewfinder; "odometer" = full-cluster capture for the OCR to search. */
   variant?: "frame" | "photo" | "odometer";
@@ -38,6 +60,17 @@ interface CameraViewProps {
    * capture button still works as a manual fallback.
    */
   onDetectQr?: (value: string) => void;
+  /**
+   * Whether a frame too blurred to read is held back for the operator to
+   * retake (the default) or passed straight through.
+   *
+   * The flows want it held: a mush frame there costs one of a few attempts and
+   * comes back with advice about the wrong problem. The odometer tester wants
+   * it through, because a frame that fails this check is precisely what
+   * someone diagnosing a phone has come to look at; it reports the same
+   * verdict next to the photo instead.
+   */
+  blurGate?: boolean;
 }
 
 /** How often (ms) to sample a frame from the live video while onDetectQr is
@@ -83,7 +116,7 @@ interface LockedRegion {
 const LOCK_PAD_X = 0.06;
 const LOCK_PAD_Y = 0.35;
 
-export function CameraView({ onCapture, variant = "photo", hint, onDetectQr }: CameraViewProps) {
+export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blurGate = true }: CameraViewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -94,7 +127,11 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr }: C
    * "Capturing" — on the gate phones the focus wait is the longer half. */
   const [captureStage, setCaptureStage] = useState<"focusing" | "capturing">("focusing");
   /** A capture that came back too blurred to read, held for the override. */
-  const [blurred, setBlurred] = useState<{ canvas: HTMLCanvasElement; settled: boolean } | null>(null);
+  const [blurred, setBlurred] = useState<{
+    canvas: HTMLCanvasElement;
+    settled: boolean;
+    diagnostics: CaptureDiagnostics;
+  } | null>(null);
   const [caps, setCaps] = useState<CameraCapabilities>({ torch: false, zoom: null, tapToFocus: false });
   const [torchOn, setTorchOn] = useState(false);
   const [zoom, setZoomValue] = useState(1);
@@ -437,10 +474,10 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr }: C
    * can take seconds, and leaving the stream live keeps the camera indicator
    * on and the preview moving as though nothing was captured.
    */
-  function commit(canvas: HTMLCanvasElement) {
+  function commit(canvas: HTMLCanvasElement, diagnostics?: CaptureDiagnostics) {
     stopStream();
     // Full canvas to the OCR, a bounded copy for storage and upload.
-    onCapture(canvas, toStoredJpeg(canvas));
+    onCapture(canvas, toStoredJpeg(canvas), diagnostics);
   }
 
   /**
@@ -464,6 +501,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr }: C
    *    sends the guard round the vehicle for nothing.
    */
   async function captureOdometer(video: HTMLVideoElement, videoTrack: MediaStreamTrack | null) {
+    const startedAt = Date.now();
     setCaptureStage("focusing");
     // The tap's pending hand-back to continuous AF would restart the hunt
     // halfway through this wait. The explicit restore below replaces it.
@@ -487,39 +525,44 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr }: C
     setCaptureStage("capturing");
     // Both candidates are full frames; crop each to the locked digits before
     // scoring, or a sharp dashboard outscores a sharp odometer.
-    const candidates: HTMLCanvasElement[] = [];
-    if (videoTrack) {
-      const still = await captureStillFrame(videoTrack);
-      if (still) candidates.push(cropToLocked(still));
-    }
-    const burst = await captureSharpestCrop(video, currentCropRect);
-    if (burst) candidates.push(cropToLocked(burst));
+    const candidates: { source: "still" | "burst"; canvas: HTMLCanvasElement; score: number }[] = [];
+    const consider = (source: "still" | "burst", canvas: HTMLCanvasElement | null) => {
+      if (!canvas) return;
+      const cropped = cropToLocked(canvas);
+      candidates.push({ source, canvas: cropped, score: focusMetrics(cropped).normalised });
+    };
+    if (videoTrack) consider("still", await captureStillFrame(videoTrack));
+    consider("burst", await captureSharpestCrop(video, currentCropRect));
 
     if (videoTrack && focusRequest?.ok) void restoreContinuousFocus(videoTrack);
     if (candidates.length === 0) return;
 
-    let best = candidates[0];
-    let bestScore = focusMetrics(best).normalised;
-    for (const candidate of candidates.slice(1)) {
-      const score = focusMetrics(candidate).normalised;
-      // >=, so that on a tie the later candidate — the preview burst, which is
-      // the one guaranteed to be a real frame of the live scene — wins.
-      if (score >= bestScore) {
-        best = candidate;
-        bestScore = score;
-      }
-    }
+    // >=, so that on a tie the later candidate — the preview burst, which is
+    // the one guaranteed to be a real frame of the live scene — wins.
+    const best = candidates.reduce((winner, c) => (c.score >= winner.score ? c : winner));
+    const diagnostics: CaptureDiagnostics = {
+      source: best.source,
+      focusScore: best.score,
+      focusSettled: wait.settled,
+      focusWaitMs: Date.now() - startedAt,
+      candidates: candidates.map((c) => ({
+        source: c.source,
+        width: c.canvas.width,
+        height: c.canvas.height,
+        score: c.score,
+      })),
+    };
 
-    if (bestScore < FOCUS_FLOOR) {
+    if (blurGate && best.score < FOCUS_FLOOR) {
       // Deliberately not committed: this would cost the operator one of their
       // few attempts and come back with misleading advice. The stream stays
       // live so the retry is a single tap, and the frame is kept so an
       // operator who disagrees can send it anyway.
-      setBlurred({ canvas: best, settled: wait.settled });
+      setBlurred({ canvas: best.canvas, settled: wait.settled, diagnostics });
       return;
     }
 
-    commit(best);
+    commit(best.canvas, diagnostics);
   }
 
   async function capture() {
@@ -703,9 +746,9 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr }: C
               <button
                 type="button"
                 onClick={() => {
-                  const { canvas } = blurred;
+                  const { canvas, diagnostics } = blurred;
                   setBlurred(null);
-                  commit(canvas);
+                  commit(canvas, diagnostics);
                 }}
                 className="rounded-xl border border-kiosk-border px-5 py-2.5 text-sm font-medium text-white active:scale-95"
               >

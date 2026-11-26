@@ -3,6 +3,7 @@ export type { KioskApp } from "./config";
 
 export { KioskShell, PrimaryButton, SecondaryButton } from "./components/kiosk-shell";
 export { CameraView } from "./components/camera-view";
+export type { CaptureDiagnostics } from "./components/camera-view";
 export { PersonCard } from "./components/person-card";
 export { SuccessBadge, BlockedBadge } from "./components/status-badge";
 export { ReportOdometerScreen } from "./components/report-odometer-screen";
@@ -24,7 +25,7 @@ export { getBuildId } from "./lib/build-info";
 export { useInstallPrompt } from "./hooks/use-install-prompt";
 
 export { decodeQr } from "./lib/barcode";
-export { toStoredJpeg } from "./lib/frame-capture";
+export { toStoredJpeg, focusMetrics, FOCUS_FLOOR } from "./lib/frame-capture";
 export { readOdometerOnDevice, preloadOdometerModel, findDigitsNear } from "./lib/odometer-ocr";
 export type { OdometerReading as OnDeviceOdometerReading, DigitReading, ReadOdometerOptions } from "./lib/odometer-ocr";
 export { formatTimestamp } from "./lib/format";

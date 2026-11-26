@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { LogOut, LogIn, Fuel, Unplug } from "lucide-react";
+import { LogOut, LogIn, Fuel, Unplug, Gauge } from "lucide-react";
 import {
   BuildStamp,
   DisconnectDialog,
@@ -12,6 +12,7 @@ import { useKioskMode } from "@/state/kiosk-mode";
 import { useExitSession } from "@/flows/exit/exit-session";
 import { useEntrySession } from "@/flows/entry/entry-session";
 import { useFuelSession } from "@/flows/fuel/fuel-session";
+import { OdometerTesterPage } from "@/pages/odometer-tester-page";
 
 interface Flow {
   app: KioskApp;
@@ -74,7 +75,12 @@ export function LauncherPage() {
   const allowed = useDeviceSession((s) => s.apps);
   const setMode = useKioskMode((s) => s.setMode);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [testingReader, setTestingReader] = useState(false);
   const available = FLOWS.filter((f) => allowed.includes(f.app));
+
+  // Local state, not a kiosk mode: the tester isn't a gate function, carries
+  // no session and must not survive a reload the way a mode would.
+  if (testingReader) return <OdometerTesterPage onClose={() => setTestingReader(false)} />;
 
   function choose(flow: Flow) {
     // Set the header wordmark before the state change that re-renders into the
@@ -135,12 +141,23 @@ export function LauncherPage() {
           <span>Powered by SigmaSoft AI</span>
           <img src="/sigma-soft-logo.png" alt="" className="h-8 w-8 object-contain" />
         </div> */}
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-center gap-2">
           <BuildStamp />
           <UpdateButton />
           {/* Deliberately plain and quiet: this is an occasional administrative
               act, not something a guard should be drawn towards between
               vehicles. The password is what actually guards it. */}
+          {/* Same quiet treatment as Disconnect, for the same reason: a
+              diagnostic for whoever is investigating a phone, not a fourth
+              thing for a guard to choose between vehicles. It needs no key and
+              no vehicle, so it sits outside the allowed-functions list above. */}
+          <button
+            type="button"
+            onClick={() => setTestingReader(true)}
+            className="flex items-center gap-1.5 rounded-full border border-kiosk-border/60 px-3 py-1 text-[11px] text-kiosk-muted active:scale-95"
+          >
+            <Gauge className="h-3 w-3" /> Test reader
+          </button>
           <button
             type="button"
             onClick={() => setDisconnecting(true)}
