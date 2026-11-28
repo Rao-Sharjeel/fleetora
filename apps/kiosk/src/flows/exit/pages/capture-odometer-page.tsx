@@ -7,6 +7,7 @@ import {
   readOdometerOnDevice,
   preloadOdometerModel,
   ODOMETER_ATTEMPT_LIMIT,
+  type CaptureInfo,
 } from "@fleetora/kiosk-core";
 import { useExitSession } from "@/flows/exit/exit-session";
 
@@ -40,7 +41,7 @@ export function CaptureOdometerPage() {
     preloadOdometerModel();
   }, []);
 
-  async function handleCapture(canvas: HTMLCanvasElement, dataUrl: string) {
+  async function handleCapture(canvas: HTMLCanvasElement, dataUrl: string, info?: CaptureInfo) {
     setBusy(true);
     setMessage(null);
     setBlocked(false);
@@ -68,6 +69,11 @@ export function CaptureOdometerPage() {
           // all of which showed up as candidates on real dashboards.
           lastOdometer: vehicle?.currentOdometer,
           excludeValues: qrDigits(vehicle?.registrationNumber, vehicle?.qrCode),
+          // Where the operator tapped, if they did. A hint for the reader, not
+          // a crop: the capture screen used to hand over only this region, so
+          // a lock that landed on the gauge panel next to the odometer threw
+          // away a photo the reader could otherwise have read.
+          region: info?.region ?? undefined,
         });
       } catch {
         modelRan = false;
@@ -120,7 +126,14 @@ export function CaptureOdometerPage() {
         !onDevice?.missingTrailingDigit;
 
       if (!confident && !unsureButRead) {
-        setMessage("Couldn't read the odometer clearly. Try again from a different angle.");
+        // Deliberately not "try a different angle": the angle is rarely the
+        // problem, and sending the guard round the vehicle wastes an attempt.
+        // What reliably helps is filling more of the frame with the digits and
+        // pointing at them.
+        setMessage(
+          "Couldn't read the odometer. Move closer so the digits fill more of the frame, tap directly on them, " +
+            "and use the light if the cluster is dim.",
+        );
         setBusy(false);
         return;
       }

@@ -10,6 +10,7 @@ import {
   focusMetrics,
   preloadOdometerModel,
   readOdometerOnDevice,
+  type CaptureInfo,
   type CaptureDiagnostics,
   type OnDeviceOdometerReading,
 } from "@fleetora/kiosk-core";
@@ -80,7 +81,7 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
     preloadOdometerModel();
   }, []);
 
-  async function handleCapture(canvas: HTMLCanvasElement, dataUrl: string, diagnostics?: CaptureDiagnostics) {
+  async function handleCapture(canvas: HTMLCanvasElement, dataUrl: string, info?: CaptureInfo) {
     setStage("reading");
     fullSizeRef.current = null;
     setFullSize(null);
@@ -97,14 +98,16 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
       // the reader is being tested on what it can see rather than on what this
       // vehicle's history allows. That means a trip meter or a dial number can
       // win, which is itself worth seeing — in a flow those are filtered out.
-      reading = await readOdometerOnDevice(canvas);
+      // The tapped region goes in as a hint, exactly as the flows pass it,
+      // so what this screen reports is what the gate would have got.
+      reading = await readOdometerOnDevice(canvas, { region: info?.region ?? undefined });
     } catch (err) {
       error = err instanceof Error ? err.message : "The on-device model failed to load.";
     }
     setResult({
       canvas,
       preview: dataUrl,
-      diagnostics,
+      diagnostics: info?.diagnostics,
       reading,
       error,
       elapsedMs: performance.now() - startedAt,

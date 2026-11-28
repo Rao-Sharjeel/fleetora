@@ -3,7 +3,7 @@ export type { KioskApp } from "./config";
 
 export { KioskShell, PrimaryButton, SecondaryButton } from "./components/kiosk-shell";
 export { CameraView } from "./components/camera-view";
-export type { CaptureDiagnostics } from "./components/camera-view";
+export type { CaptureDiagnostics, CaptureInfo, LockedRegion } from "./components/camera-view";
 export { PersonCard } from "./components/person-card";
 export { SuccessBadge, BlockedBadge } from "./components/status-badge";
 export { ReportOdometerScreen } from "./components/report-odometer-screen";

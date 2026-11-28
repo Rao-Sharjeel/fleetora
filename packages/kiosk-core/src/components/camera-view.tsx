@@ -8,6 +8,7 @@ import {
   focusMetrics,
   FOCUS_FLOOR,
   mapOverlayToVideoRect,
+  mapPreviewRectToFrame,
   regionZoomTransform,
   toStoredJpeg,
   waitForFocusToSettle,
@@ -24,14 +25,35 @@ import {
   type FocusRequest,
 } from "../lib/camera-controls";
 
+/** A digit region the operator has locked onto, in the video's own pixels. */
+export interface LockedRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** What came out of a capture besides the picture. */
+export interface CaptureInfo {
+  /**
+   * Where the operator said the digits are, in the captured frame's own
+   * pixels, or null if they never tapped.
+   *
+   * Passed on to the reader as a hint. The capture used to crop the frame to
+   * this region itself, which made a misplaced lock fatal — the reader never
+   * saw the rest of a photo it could have read.
+   */
+  region: LockedRegion | null;
+  diagnostics: CaptureDiagnostics;
+}
+
 /**
  * What the capture had to work with, for the odometer tester.
  *
- * None of the flows use this — they only need the frame. It exists because
- * "the odometer doesn't work on this phone" is a claim about the photo, and
- * answering it needs the numbers behind the photo: whether focus converged,
- * which candidate won and by how much. Optional third argument so the six
- * flow capture screens are untouched.
+ * None of the flows use this — they only need the frame and the region. It
+ * exists because "the odometer doesn't work on this phone" is a claim about
+ * the photo, and answering it needs the numbers behind the photo: whether
+ * focus converged, which candidate won and by how much.
  */
 export interface CaptureDiagnostics {
   /** Which candidate won: the camera's photo pipeline, or the preview burst. */
@@ -47,7 +69,7 @@ export interface CaptureDiagnostics {
 }
 
 interface CameraViewProps {
-  onCapture: (canvas: HTMLCanvasElement, dataUrl: string, diagnostics?: CaptureDiagnostics) => void;
+  onCapture: (canvas: HTMLCanvasElement, dataUrl: string, info?: CaptureInfo) => void;
   /** "frame" = dashed box for scanning a card/QR; "photo" = plain rounded
    * viewfinder; "odometer" = full-cluster capture for the OCR to search. */
   variant?: "frame" | "photo" | "odometer";
@@ -103,18 +125,6 @@ interface FocusPoint {
   key: number;
 }
 
-/** A digit region the operator has locked onto, in the video's own pixels. */
-interface LockedRegion {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-/** Padding around a locked region when it is cropped for the reader — the
- * detector's boxes hug the glyphs, and a crop that shaves them costs digits. */
-const LOCK_PAD_X = 0.06;
-const LOCK_PAD_Y = 0.35;
 
 export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blurGate = true }: CameraViewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -137,6 +147,9 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
   const [zoom, setZoomValue] = useState(1);
   const [focusPoint, setFocusPoint] = useState<FocusPoint | null>(null);
   const [locked, setLocked] = useState<LockedRegion | null>(null);
+  /** Whether the lock came from the detector or is just a band around the tap
+   * — worth saying, because one of them is a guess. */
+  const [lockDetected, setLockDetected] = useState(true);
   const [lockZoom, setLockZoom] = useState<{ transform: string; transformOrigin: string } | undefined>();
   const [locking, setLocking] = useState(false);
   const [lockMissed, setLockMissed] = useState(false);
@@ -160,6 +173,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
     streamRef.current = null;
     setStalled(false);
     setLocked(null);
+    setLockDetected(true);
     setLockZoom(undefined);
     setAttempt((n) => n + 1);
   }, []);
@@ -351,28 +365,49 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
     return { x: vw * 0.2, y: vh * 0.3, width: vw * 0.6, height: vh * 0.4 };
   }, [locked]);
 
-  /** Crops a full frame down to the locked digits, with the reader's padding. */
-  const cropToLocked = useCallback(
-    (canvas: HTMLCanvasElement): HTMLCanvasElement => {
+  /**
+   * The locked region in a captured frame's own coordinates.
+   *
+   * The lock is measured on the preview, and a `takePhoto()` still is neither
+   * the same size nor necessarily the same shape — see `mapPreviewRectToFrame`
+   * for why the shape is the part that used to go wrong.
+   */
+  const regionInFrame = useCallback(
+    (canvas: HTMLCanvasElement): LockedRegion | null => {
       const video = videoRef.current;
-      if (!locked || !video?.videoWidth) return canvas;
-      // A locked region is in preview-frame pixels; a full-resolution still is
-      // larger, so scale before cropping or the crop lands somewhere else.
-      const ratio = canvas.width / video.videoWidth;
-      const padX = locked.width * LOCK_PAD_X;
-      const padY = locked.height * LOCK_PAD_Y;
-      const x = Math.max(0, (locked.x - padX) * ratio);
-      const y = Math.max(0, (locked.y - padY) * ratio);
-      const width = Math.min(canvas.width - x, (locked.width + padX * 2) * ratio);
-      const height = Math.min(canvas.height - y, (locked.height + padY * 2) * ratio);
-      if (width < 16 || height < 8) return canvas;
-      const cropped = document.createElement("canvas");
-      cropped.width = Math.round(width);
-      cropped.height = Math.round(height);
-      cropped.getContext("2d")?.drawImage(canvas, x, y, width, height, 0, 0, cropped.width, cropped.height);
-      return cropped;
+      if (!locked || !video?.videoWidth) return null;
+      const mapped = mapPreviewRectToFrame(
+        { width: video.videoWidth, height: video.videoHeight },
+        { width: canvas.width, height: canvas.height },
+        locked,
+      );
+      if (!mapped || mapped.width < 16 || mapped.height < 8) return null;
+      return mapped;
     },
     [locked],
+  );
+
+  /**
+   * The part of a frame that focus is judged on.
+   *
+   * Only ever for scoring — never what gets handed to the reader. Averaging
+   * sharpness across a whole dashboard hides a blurred odometer behind a
+   * crisply focused steering wheel, so when there is a lock, the score is of
+   * the digits.
+   */
+  const regionForScoring = useCallback(
+    (canvas: HTMLCanvasElement): HTMLCanvasElement => {
+      const region = regionInFrame(canvas);
+      if (!region) return canvas;
+      const cropped = document.createElement("canvas");
+      cropped.width = Math.round(region.width);
+      cropped.height = Math.round(region.height);
+      cropped
+        .getContext("2d")
+        ?.drawImage(canvas, region.x, region.y, region.width, region.height, 0, 0, cropped.width, cropped.height);
+      return cropped;
+    },
+    [regionInFrame],
   );
 
   function stopStream() {
@@ -448,6 +483,9 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
           height: found.y2 - found.y1,
         };
         setLocked(region);
+        // Score 0 is findDigitsNear's marker for a band around the tap rather
+        // than a detected line of text.
+        setLockDetected(found.score > 0);
         setLockZoom(regionZoomTransform(video, region) ?? undefined);
       } else {
         // Leave any existing lock alone rather than dropping it on a stray tap.
@@ -463,6 +501,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
   function clearLock() {
     setBlurred(null);
     setLocked(null);
+    setLockDetected(true);
     setLockZoom(undefined);
     setLockMissed(false);
   }
@@ -477,7 +516,11 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
   function commit(canvas: HTMLCanvasElement, diagnostics?: CaptureDiagnostics) {
     stopStream();
     // Full canvas to the OCR, a bounded copy for storage and upload.
-    onCapture(canvas, toStoredJpeg(canvas), diagnostics);
+    onCapture(
+      canvas,
+      toStoredJpeg(canvas),
+      diagnostics ? { region: regionInFrame(canvas), diagnostics } : undefined,
+    );
   }
 
   /**
@@ -523,13 +566,15 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
     const wait = await waitForFocusToSettle(video, focusRect);
 
     setCaptureStage("capturing");
-    // Both candidates are full frames; crop each to the locked digits before
-    // scoring, or a sharp dashboard outscores a sharp odometer.
+    // Both candidates are full frames, and stay that way — only the score is
+    // taken from the locked digits, because a sharp dashboard would otherwise
+    // outscore a sharp odometer. Cropping the frame itself is what made a
+    // misplaced lock unrecoverable; the region travels alongside the picture
+    // now, and the reader decides what to do with it.
     const candidates: { source: "still" | "burst"; canvas: HTMLCanvasElement; score: number }[] = [];
     const consider = (source: "still" | "burst", canvas: HTMLCanvasElement | null) => {
       if (!canvas) return;
-      const cropped = cropToLocked(canvas);
-      candidates.push({ source, canvas: cropped, score: focusMetrics(cropped).normalised });
+      candidates.push({ source, canvas, score: focusMetrics(regionForScoring(canvas)).normalised });
     };
     if (videoTrack) consider("still", await captureStillFrame(videoTrack));
     consider("burst", await captureSharpestCrop(video, currentCropRect));
@@ -635,7 +680,8 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
         {variant === "odometer" && locked && (
           <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
             <span className="flex items-center gap-1.5 rounded-full bg-kiosk-accent/90 px-3 py-1 text-xs font-medium text-white">
-              <Crosshair className="h-3.5 w-3.5" /> Locked on these digits
+              <Crosshair className="h-3.5 w-3.5" />
+              {lockDetected ? "Locked on these digits" : "Reading where you tapped"}
             </span>
           </div>
         )}

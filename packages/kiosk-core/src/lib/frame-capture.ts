@@ -64,6 +64,43 @@ export function mapOverlayToVideoRect(
   };
 }
 
+/**
+ * Maps a rectangle in the preview stream's pixels onto a captured frame's.
+ *
+ * A `takePhoto()` still is not simply a bigger copy of the preview. The
+ * preview is requested at 16:9 and a phone sensor is 4:3, so the still
+ * typically has the taller field of view and the preview's content sits
+ * vertically centred inside it. Scaling by the width ratio alone — which is
+ * what this code used to do — therefore lands every mapped rectangle high by
+ * half the difference: on a 1920x1080 preview against a 4032x3024 still, about
+ * 180 preview pixels, which on a real cluster is almost exactly the gap from
+ * the odometer up to the gauges above it.
+ *
+ * The assumption is that the preview's whole field of view is present in the
+ * frame and centred — hence the smaller of the two scale factors. Where the
+ * two share an aspect ratio this reduces to a plain scale with no offset,
+ * which is the burst-frame case.
+ */
+export function mapPreviewRectToFrame(
+  preview: { width: number; height: number },
+  frame: { width: number; height: number },
+  rect: { x: number; y: number; width: number; height: number },
+): { x: number; y: number; width: number; height: number } | null {
+  if (!preview.width || !preview.height || !frame.width || !frame.height) return null;
+  const scale = Math.min(frame.width / preview.width, frame.height / preview.height);
+  const offsetX = (frame.width - preview.width * scale) / 2;
+  const offsetY = (frame.height - preview.height * scale) / 2;
+
+  const x = Math.max(0, Math.min(rect.x * scale + offsetX, frame.width));
+  const y = Math.max(0, Math.min(rect.y * scale + offsetY, frame.height));
+  return {
+    x,
+    y,
+    width: Math.max(0, Math.min(rect.width * scale, frame.width - x)),
+    height: Math.max(0, Math.min(rect.height * scale, frame.height - y)),
+  };
+}
+
 /** Draws a region of the video into a new canvas at source resolution. */
 export function cropVideoToCanvas(
   video: HTMLVideoElement,
