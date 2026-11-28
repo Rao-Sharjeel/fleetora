@@ -38,6 +38,9 @@ SECRET_KEY = env("DJANGO_SECRET_KEY", default="django-insecure-dev-only-change-m
 SHARED_APPS = [
     "django_tenants",
     "tenants",
+    # backups: a pg_dump covers the whole cluster, so a backup is never one
+    # tenant's. Its records live in the public schema, like tenants' own.
+    "backups",
     "django.contrib.contenttypes",
     "django.contrib.auth",
     "django.contrib.admin",
@@ -174,6 +177,14 @@ AWS_S3_ENDPOINT_URL = env("B2_ENDPOINT_URL", default=f"https://s3.{AWS_S3_REGION
 AWS_DEFAULT_ACL = None
 AWS_QUERYSTRING_EXPIRE = 3600
 AWS_S3_FILE_OVERWRITE = False
+
+# --- Database backups: a separate B2 bucket ---------------------------------
+# Deliberately not defaulted to the media bucket. Media objects are handed to
+# browsers as presigned URLs; a dump of every tenant's data is not something to
+# keep one misconfiguration away from that. Unset means the backup screen says
+# it is not configured rather than quietly writing dumps next to the photos.
+B2_BACKUP_BUCKET_NAME = env("B2_BACKUP_BUCKET_NAME", default="")
+B2_BACKUP_PREFIX = env("B2_BACKUP_PREFIX", default="db/")
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 

@@ -432,11 +432,56 @@ $C exec db psql -U <project>_user -d <project>_db
 
 ### Database backup
 
-```bash
-docker compose -p <project>-production -f docker-compose.prod.yml \
-  exec -T db pg_dump -U <project>_user <project>_db | gzip \
-  > "/srv/backups/<project>-$(date +%F).sql.gz"
+Administration → Database Backups takes a dump and uploads it to Backblaze
+B2. Admin-only, and metadata-only: the list shows names, sizes and times, but
+nothing downloads a dump through the console, because one dump holds every
+tenant's data.
+
+It needs a bucket of its own — separate from the media bucket, whose objects
+are handed to browsers as presigned URLs — set in `backend/.env.production`:
+
 ```
+B2_BACKUP_BUCKET_NAME=drive-backups
+B2_BACKUP_PREFIX=db/
+```
+
+Until that is set, the screen says backups are not configured rather than
+showing an empty list. The B2 credentials are the same `B2_KEY_ID` /
+`B2_APPLICATION_KEY` the media bucket uses, so the application key must be
+scoped to reach both buckets.
+
+`pg_dump` lives in the backend image, pinned to `postgresql-client-16` to
+match the `postgres:16` server (`docker-compose.prod.yml`). **Raise both
+together** — pg_dump refuses outright to dump from a server newer than itself.
+
+#### On a schedule
+
+The console button is manual, which is thin protection on its own: a backup
+taken when someone remembered is not a recovery point. The same job runs as a
+management command, which is what a cron entry should use — it is synchronous
+and exits non-zero on failure, so the scheduler's own alerting notices:
+
+```bash
+30 2 * * * cd /srv/fleetora-production && docker compose -p fleetora-production \
+  -f docker-compose.prod.yml exec -T backend \
+  python manage.py backup_database --triggered-by=cron >> /var/log/fleetora-backup.log 2>&1
+```
+
+#### Restoring
+
+The dumps are PostgreSQL's custom format, so `pg_restore`, not `psql`. On a
+fresh droplet, with the compose stack up and the dump pulled from B2:
+
+```bash
+# Into the empty database the db container created on first boot.
+docker compose -p fleetora-production -f docker-compose.prod.yml \
+  exec -T db pg_restore -U fleetora_user -d fleetora_db --no-owner --no-privileges \
+  < fleetora-20261127T090000Z.dump
+```
+
+The dumps are taken with `--no-owner --no-privileges`, so a differently-named
+role on the new cluster is not a problem. Every tenant schema is in the one
+file; there is no per-tenant dump.
 
 ### Disk
 

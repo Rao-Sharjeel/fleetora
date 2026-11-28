@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { getBackups, startBackup } from "@/services/backups.service";
 import {
   getSettings,
   updateKioskReleasePassword,
@@ -23,5 +24,30 @@ export function useUpdateKioskReleasePassword() {
   return useMutation({
     mutationFn: (password: string) => updateKioskReleasePassword(password),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["settings"] }),
+  });
+}
+
+/**
+ * The database backups, polled while one is running.
+ *
+ * A dump is taken in a background thread on the server and the POST returns
+ * immediately, so the only way to learn the outcome is to ask again. Polling
+ * stops the moment nothing is running — this is a page an administrator leaves
+ * open, and there is no reason to keep asking about a settled list.
+ */
+export function useBackups() {
+  return useQuery({
+    queryKey: ["backups"],
+    queryFn: getBackups,
+    refetchInterval: (query) =>
+      query.state.data?.backups.some((b) => b.status === "running") ? 5_000 : false,
+  });
+}
+
+export function useStartBackup() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: startBackup,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["backups"] }),
   });
 }

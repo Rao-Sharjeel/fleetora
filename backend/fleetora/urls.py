@@ -12,6 +12,7 @@ urlpatterns = [
     path("api/", include("documents.urls")),
     path("api/", include("requisitions.urls")),
     path("api/", include("common.urls")),
+    path("api/", include("backups.urls")),
     # tenants.urls (Super Admin login + tenant management) — gated by
     # IsSuperAdmin/SuperAdminJWTAuthentication at the view level, not by a
     # separate urlconf: with user-based multi-tenancy there's only ever one

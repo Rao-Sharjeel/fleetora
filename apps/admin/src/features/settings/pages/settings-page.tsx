@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { AlertTriangle, CheckCircle2, DatabaseBackup, Loader2 } from "lucide-react";
 import { PageHeader } from "@/components/shared/page-header";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -8,12 +9,14 @@ import { FormField } from "@/components/shared/form-field";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
+  useBackups,
   useSettings,
+  useStartBackup,
   useUpdateKioskReleasePassword,
   useUpdateMaintenanceThresholds,
 } from "@/features/settings/hooks";
 import { useMasterCollection } from "@/features/master-data/hooks";
-import { useCan } from "@/hooks/use-session";
+import { useCan, useIsAdmin } from "@/hooks/use-session";
 
 const THEME_SWATCHES = [
   { label: "Primary (brass)", var: "--primary" },
@@ -102,6 +105,7 @@ export function SettingsPage() {
 
       <MaintenanceThresholdsCard />
       <KioskDisconnectCard />
+      <DatabaseBackupCard />
     </div>
   );
 }
@@ -313,6 +317,201 @@ function KioskDisconnectCard() {
                 )}
               </div>
             )}
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Bytes as something a person reads at a glance. */
+function formatSize(bytes: number | null): string {
+  if (bytes === null || bytes === undefined) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
+}
+
+/** An absolute local timestamp plus how long ago, because both questions get
+ * asked of a backup list: "is there a recent one" and "which one is from
+ * before the thing that went wrong". */
+function formatTaken(iso: string): { absolute: string; relative: string } {
+  const date = new Date(iso);
+  const absolute = date.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const minutes = Math.round((Date.now() - date.getTime()) / 60000);
+  if (minutes < 1) return { absolute, relative: "just now" };
+  if (minutes < 60) return { absolute, relative: `${minutes} min ago` };
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return { absolute, relative: `${hours} h ago` };
+  return { absolute, relative: `${Math.round(hours / 24)} days ago` };
+}
+
+/**
+ * Taking a dump of the database and keeping it off this machine.
+ *
+ * The droplet is a single point of failure for everything: the database, the
+ * app, the uploads. This is the one screen that does something about that —
+ * `pg_dump` to Backblaze B2, which is where the vehicle photos already live.
+ *
+ * Admin-only, matching the API, and for the same reasons: a dump covers every
+ * tenant's schema, and it is heavy work on a two-worker droplet. There is
+ * deliberately nothing here that downloads a dump — the list is names, sizes
+ * and times, and restoring is done by an operator holding the bucket's own
+ * credentials, not through a tenant's console.
+ */
+function DatabaseBackupCard() {
+  const isAdmin = useIsAdmin();
+  const { data, isLoading, isError, error } = useBackups();
+  const start = useStartBackup();
+
+  // Not merely hidden from non-admins in the UI: the endpoint refuses them, so
+  // rendering the card would only show a permanently failing panel.
+  if (!isAdmin) return null;
+
+  const backups = data?.backups ?? [];
+  const running = backups.some((b) => b.status === "running") || start.isPending;
+  const latestGood = backups.find((b) => b.inBucket);
+
+  async function handleBackup() {
+    try {
+      await start.mutateAsync();
+      toast.success("Backup started. It will appear below when it finishes.");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not start the backup.");
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <DatabaseBackup className="h-4 w-4" /> Database Backups
+        </CardTitle>
+        <CardDescription>
+          A full dump of the database, uploaded to Backblaze B2 so it survives the loss of this server.
+          {data?.destination ? ` Stored in ${data.destination}.` : ""}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        {isLoading ? (
+          <div aria-busy className="flex flex-col gap-3">
+            <span className="sr-only" role="status">
+              Loading backups…
+            </span>
+            <Skeleton className="h-9 w-40" />
+            {Array.from({ length: 3 }).map((_, i) => (
+              <Skeleton key={i} className="h-10 w-full" />
+            ))}
+          </div>
+        ) : isError ? (
+          <p className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+            {error instanceof Error ? error.message : "Could not load the backup list."}
+          </p>
+        ) : !data?.configured ? (
+          // Being explicit about this rather than showing an empty list: "no
+          // backups yet" and "backups were never switched on" look identical
+          // and mean very different things when the server is gone.
+          <p className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+            {data?.detail || "Backups are not configured on the server."}
+          </p>
+        ) : (
+          <>
+            {data.detail && (
+              <p className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+                {data.detail}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3">
+              <Button onClick={handleBackup} disabled={running} loading={running} loadingText="Backing up…">
+                Back Up Now
+              </Button>
+              {latestGood ? (
+                <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
+                  <CheckCircle2 className="h-4 w-4 text-success" />
+                  Last backup {formatTaken(latestGood.takenAt).relative}
+                </span>
+              ) : (
+                <span className="text-sm text-muted-foreground">No backup has been stored yet.</span>
+              )}
+            </div>
+
+            {running && (
+              <p className="flex items-center gap-2 text-sm text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Dumping the database and uploading it. This keeps running if you leave the page.
+              </p>
+            )}
+
+            {backups.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-border text-left text-xs uppercase text-muted-foreground">
+                      <th className="py-2 pr-4 font-medium">Taken</th>
+                      <th className="py-2 pr-4 font-medium">Size</th>
+                      <th className="py-2 pr-4 font-medium">By</th>
+                      <th className="py-2 font-medium">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {backups.map((backup, i) => {
+                      const taken = formatTaken(backup.takenAt);
+                      return (
+                        <tr key={backup.key || `run-${i}`} className="border-b border-border/50 last:border-0">
+                          <td className="py-2 pr-4 align-top">
+                            <span className="block">{taken.absolute}</span>
+                            <span className="block text-xs text-muted-foreground">{taken.relative}</span>
+                          </td>
+                          <td className="py-2 pr-4 align-top tabular-nums">{formatSize(backup.sizeBytes)}</td>
+                          <td className="py-2 pr-4 align-top text-muted-foreground">{backup.triggeredBy || "—"}</td>
+                          <td className="py-2 align-top">
+                            {backup.status === "success" ? (
+                              <Badge variant="success" dot={false}>
+                                Stored
+                              </Badge>
+                            ) : backup.status === "running" ? (
+                              <Badge variant="muted" dot={false}>
+                                Running…
+                              </Badge>
+                            ) : (
+                              <div>
+                                <Badge variant="destructive" dot={false}>
+                                  Failed
+                                </Badge>
+                                {backup.error && (
+                                  <p className="mt-1 max-w-md text-xs text-muted-foreground">{backup.error}</p>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <p className="text-xs text-muted-foreground">
+              Dumps are in PostgreSQL's custom format, restored with <code>pg_restore</code>. They are not downloadable
+              from here — a dump holds every tenant's data, so restoring is done with the bucket's own credentials.
+            </p>
           </>
         )}
       </CardContent>
