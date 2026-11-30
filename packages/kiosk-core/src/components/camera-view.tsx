@@ -35,13 +35,10 @@ export interface CaptureInfo {
   /**
    * The guide box, in the captured frame's own pixels.
    *
-   * Passed to the reader as a hint, not as a crop. Aiming the digits into a
-   * box is the reliable half of this — it keeps the speedometer's dial
-   * numbers out of the picture, which is where the one confident wrong read
-   * in the sample set came from. Cropping to it is the unreliable half: a
-   * guard in a hurry aims roughly, and on the sample set a sloppily framed
-   * crop read 5/8 where a well-framed one read 7/8. So the reader gets the
-   * box first and the whole frame behind it.
+   * The reader crops to this and reads nothing outside it. The frame still
+   * travels whole so the capture trail keeps a picture showing how the guard
+   * framed the shot — which is what makes a bad reading diagnosable — but
+   * what gets read is the box, and only the box.
    */
   region: LockedRegion | null;
   diagnostics: CaptureDiagnostics;

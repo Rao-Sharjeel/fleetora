@@ -315,23 +315,37 @@ function toWorkingSize(source: HTMLCanvasElement): HTMLCanvasElement {
 }
 
 /**
- * The guide box as a TextBox in the captured frame's own coordinates.
+ * The guide box as its own image — everything else is discarded.
  *
- * Clamped, and dropped outright if what survives is too small to be a number
- * — a box that has drifted off the frame is better ignored than read as a
- * sliver of edge.
+ * This is the whole contract of the box: what the guard framed is what gets
+ * read, and nothing outside it is ever looked at. Letting the reader fall
+ * back to the rest of the frame produced exactly the failure the box exists
+ * to prevent — a cluster whose box was filled with 105407 came back 2040,
+ * which is the speedometer's "20" and "40" dial markings read as one number.
+ * A confident wrong reading is far more expensive than a decline: a decline
+ * costs a retake, a wrong number silently corrupts the odometer log and every
+ * figure derived from it.
+ *
+ * Cropped from the original pixels, before toWorkingSize, so framing the
+ * digits buys resolution rather than being resampled twice.
  */
-function regionBox(
+function cropToRegion(
   input: HTMLCanvasElement,
   region: { x: number; y: number; width: number; height: number } | undefined,
-): TextBox | null {
-  if (!region || !input.width) return null;
-  const x1 = Math.max(0, Math.round(region.x));
-  const y1 = Math.max(0, Math.round(region.y));
-  const x2 = Math.min(input.width, Math.round(region.x + region.width));
-  const y2 = Math.min(input.height, Math.round(region.y + region.height));
-  if (x2 - x1 < 8 || y2 - y1 < 6) return null;
-  return { x1, y1, x2, y2, score: 1 };
+): HTMLCanvasElement | null {
+  if (!region || !input.width || !input.height) return null;
+  const x = Math.max(0, Math.round(region.x));
+  const y = Math.max(0, Math.round(region.y));
+  const width = Math.min(input.width - x, Math.round(region.width));
+  const height = Math.min(input.height - y, Math.round(region.height));
+  if (width < 16 || height < 8) return null;
+  const cropped = document.createElement("canvas");
+  cropped.width = width;
+  cropped.height = height;
+  const ctx = cropped.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(input, x, y, width, height, 0, 0, width, height);
+  return cropped;
 }
 
 /**
@@ -678,7 +692,11 @@ export async function readOdometerOnDevice(
   options: ReadOdometerOptions = {},
 ): Promise<OdometerReading | null> {
   const [det, rec] = await Promise.all([getDetSession(), getRecSession()]);
-  const source = toWorkingSize(input);
+  // Everything below works on the guide box alone when the capture screen
+  // supplied one. Detection, the whole-frame pass and every crop variant are
+  // therefore all inside the box by construction — see cropToRegion.
+  const framed = cropToRegion(input, options.region) ?? input;
+  const source = toWorkingSize(framed);
 
   // Escalating rather than doing everything up front. Running all three
   // detection passes and all six crop variants took ~6s per capture in the
@@ -742,42 +760,21 @@ export async function readOdometerOnDevice(
     // resolves on one box in the cheapest attempt instead of working through
     // a dashboard's worth of detected regions.
     const wholeFrame: TextBox = { x1: 0, y1: 0, x2: source.width, y2: source.height, score: 1 };
-    // The guide box first where the capture screen supplied one: it is the
-    // best prior available, because the guard aimed the digits into it. Still
-    // only a prior — the whole frame and the detected boxes follow it, so a
-    // roughly aimed shot costs a few hundred milliseconds rather than the
-    // reading. Measured on tools/odometer-eval's sample set: a well-framed
-    // crop reads 7/8 like the whole photo, a sloppily framed one 5/8, so the
-    // fallback is what makes the box safe to rely on.
-    //
-    // Read against `input`, not `source`: toWorkingSize has already shrunk
-    // the frame to WORK_LIMIT, and the recogniser resamples each crop to 48px
-    // high, so taking the box from the original pixels is the difference
-    // between resampling once and twice. That detail is the whole reason for
-    // framing the digits in the first place.
-    const guide = regionBox(input, options.region);
-    const reads: { from: HTMLCanvasElement; box: TextBox; forceContrast: boolean }[] = [
-      ...(guide ? [{ from: input, box: guide, forceContrast: true }] : []),
-      { from: source, box: wholeFrame, forceContrast: true },
-      ...rankBoxes(mergeBoxes(detected))
-        .slice(0, MAX_BOXES)
-        .map((box) => ({ from: source, box, forceContrast: false })),
-    ];
+    const boxes = [wholeFrame, ...rankBoxes(mergeBoxes(detected)).slice(0, MAX_BOXES)];
 
     allCandidates = [];
-    for (const read of reads) {
+    for (const box of boxes) {
       // Checked per box, not just per attempt: one attempt across several boxes
       // could already outrun the budget on its own, and the whole point of the
       // deadline is that the operator gets an answer either way.
       if (Date.now() - startedAt > DEADLINE_MS) break;
-      // Contrast variants are forced for the whole-frame and guide boxes.
-      // Their paddings all clamp to the same rectangle, so without them their
-      // "variants" are three identical crops and the agreement check — the
-      // thing that catches a confident wrong read — passes vacuously. This
-      // matches what was measured in tools/odometer-eval, where every box gets
-      // a contrast pass.
-      const withContrast = attempt.withContrast || read.forceContrast;
-      allCandidates.push(...(await readBox(rec, read.from, read.box, withContrast, options)));
+      // Contrast variants are forced for the whole-frame box. Its paddings all
+      // clamp to the same rectangle, so without them its "variants" are three
+      // identical crops and the agreement check — the thing that catches a
+      // confident wrong read — passes vacuously. This matches what was
+      // measured in tools/odometer-eval, where every box gets a contrast pass.
+      const withContrast = attempt.withContrast || box === wholeFrame;
+      allCandidates.push(...(await readBox(rec, source, box, withContrast, options)));
     }
     seenCandidates.push(...allCandidates);
 
