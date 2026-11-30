@@ -26,7 +26,7 @@ export { useInstallPrompt } from "./hooks/use-install-prompt";
 
 export { decodeQr } from "./lib/barcode";
 export { toStoredJpeg, focusMetrics, FOCUS_FLOOR } from "./lib/frame-capture";
-export { readOdometerOnDevice, preloadOdometerModel, findDigitsNear } from "./lib/odometer-ocr";
+export { readOdometerOnDevice, preloadOdometerModel } from "./lib/odometer-ocr";
 export type { OdometerReading as OnDeviceOdometerReading, DigitReading, ReadOdometerOptions } from "./lib/odometer-ocr";
 export { formatTimestamp } from "./lib/format";
 export { ApiError } from "./lib/api-client";

@@ -32,6 +32,7 @@ import { LoginPage } from "@/features/auth/login-page";
 import { useSession } from "@/hooks/use-session";
 import { ADMIN_ONLY, GATE_PERMISSIONS, defaultRouteFor } from "@/routes/nav-config";
 import { OdometerIssuesPage } from "@/features/odometer-issues/pages/odometer-issues-page";
+import { OdometerReadsPage } from "@/features/odometer-reads/pages/odometer-reads-page";
 
 function HomeRedirect() {
   const { isAuthenticated, userType, permissions } = useSession();
@@ -209,6 +210,14 @@ export default function App() {
           element={
             <PermissionGuard anyOf={["odometer_issues.view"]}>
               <OdometerIssuesPage />
+            </PermissionGuard>
+          }
+        />
+        <Route
+          path="/odometer-reads"
+          element={
+            <PermissionGuard anyOf={["odometer_issues.view"]}>
+              <OdometerReadsPage />
             </PermissionGuard>
           }
         />

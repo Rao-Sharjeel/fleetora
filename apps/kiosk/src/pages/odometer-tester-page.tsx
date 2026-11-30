@@ -138,7 +138,7 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
             instead of standing between you and it. */}
         <CameraView
           variant="odometer"
-          hint="Tap the odometer digits to lock on"
+          hint="Zoom so the digits fill the box, then capture"
           onCapture={handleCapture}
           blurGate={false}
         />

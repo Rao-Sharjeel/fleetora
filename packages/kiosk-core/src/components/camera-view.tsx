@@ -1,19 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Crosshair, Flashlight, FlashlightOff, Loader2, RefreshCw, X, ZoomIn } from "lucide-react";
+import { Flashlight, FlashlightOff, Loader2, RefreshCw, ZoomIn } from "lucide-react";
 import { decodeQr } from "../lib/barcode";
 import {
   captureSharpestCrop,
   captureStillFrame,
-  cropVideoToCanvas,
   focusMetrics,
   FOCUS_FLOOR,
   mapOverlayToVideoRect,
   mapPreviewRectToFrame,
-  regionZoomTransform,
   toStoredJpeg,
   waitForFocusToSettle,
 } from "../lib/frame-capture";
-import { findDigitsNear } from "../lib/odometer-ocr";
 import { CameraDiagnostics } from "./camera-diagnostics";
 import {
   focusAt,
@@ -25,7 +22,7 @@ import {
   type FocusRequest,
 } from "../lib/camera-controls";
 
-/** A digit region the operator has locked onto, in the video's own pixels. */
+/** The guide box's region, in a frame's own pixels. */
 export interface LockedRegion {
   x: number;
   y: number;
@@ -36,12 +33,15 @@ export interface LockedRegion {
 /** What came out of a capture besides the picture. */
 export interface CaptureInfo {
   /**
-   * Where the operator said the digits are, in the captured frame's own
-   * pixels, or null if they never tapped.
+   * The guide box, in the captured frame's own pixels.
    *
-   * Passed on to the reader as a hint. The capture used to crop the frame to
-   * this region itself, which made a misplaced lock fatal — the reader never
-   * saw the rest of a photo it could have read.
+   * Passed to the reader as a hint, not as a crop. Aiming the digits into a
+   * box is the reliable half of this — it keeps the speedometer's dial
+   * numbers out of the picture, which is where the one confident wrong read
+   * in the sample set came from. Cropping to it is the unreliable half: a
+   * guard in a hurry aims roughly, and on the sample set a sloppily framed
+   * crop read 5/8 where a well-framed one read 7/8. So the reader gets the
+   * box first and the whole frame behind it.
    */
   region: LockedRegion | null;
   diagnostics: CaptureDiagnostics;
@@ -146,13 +146,6 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
   const [torchOn, setTorchOn] = useState(false);
   const [zoom, setZoomValue] = useState(1);
   const [focusPoint, setFocusPoint] = useState<FocusPoint | null>(null);
-  const [locked, setLocked] = useState<LockedRegion | null>(null);
-  /** Whether the lock came from the detector or is just a band around the tap
-   * — worth saying, because one of them is a guess. */
-  const [lockDetected, setLockDetected] = useState(true);
-  const [lockZoom, setLockZoom] = useState<{ transform: string; transformOrigin: string } | undefined>();
-  const [locking, setLocking] = useState(false);
-  const [lockMissed, setLockMissed] = useState(false);
   /** The stream was acquired but no frames are arriving — a black preview. */
   const [stalled, setStalled] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -172,9 +165,6 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     setStalled(false);
-    setLocked(null);
-    setLockDetected(true);
-    setLockZoom(undefined);
     setAttempt((n) => n + 1);
   }, []);
 
@@ -289,20 +279,6 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
   }, [stalled, restart]);
 
   useEffect(() => {
-    if (!locked) return;
-    const recompute = () => {
-      const video = videoRef.current;
-      if (video) setLockZoom(regionZoomTransform(video, locked) ?? undefined);
-    };
-    window.addEventListener("resize", recompute);
-    window.addEventListener("orientationchange", recompute);
-    return () => {
-      window.removeEventListener("resize", recompute);
-      window.removeEventListener("orientationchange", recompute);
-    };
-  }, [locked]);
-
-  useEffect(() => {
     if (!onDetectQr) return;
     let cancelled = false;
     let busy = false;
@@ -332,14 +308,25 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
     };
   }, [onDetectQr]);
 
-  /** The region the dashed frame is drawn over, in the video's own pixels.
-   * Falls back to the whole frame when there's no frame overlay to measure. */
-  const currentCropRect = useCallback(() => {
+  /** The whole frame. Captures are never cropped — see CaptureInfo.region for
+   * why the guide box is a hint to the reader rather than a crop. */
+  const fullFrameRect = useCallback(() => {
     const video = videoRef.current!;
+    return { x: 0, y: 0, width: video.videoWidth, height: video.videoHeight };
+  }, []);
+
+  /**
+   * The guide box in the video's own pixels, measured from the drawn outline.
+   *
+   * Measured rather than computed so there is exactly one definition of where
+   * the box is — the one the guard can see. The preview is drawn with
+   * `object-fit: cover`, so the visible region is a centred sub-rectangle of
+   * the frame and the outline has to be mapped back the same way a crop is.
+   */
+  const guideRect = useCallback((): LockedRegion | null => {
+    const video = videoRef.current;
     const overlay = overlayRef.current;
-    // No measured overlay (QR/photo variants) means capture the full frame,
-    // exactly as before — only the odometer band opts into cropping.
-    if (!overlay) return { x: 0, y: 0, width: video.videoWidth, height: video.videoHeight };
+    if (!video?.videoWidth || !overlay) return null;
     const videoBox = video.getBoundingClientRect();
     const overlayBox = overlay.getBoundingClientRect();
     return mapOverlayToVideoRect(video, {
@@ -351,40 +338,42 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
   }, []);
 
   /**
-   * The region focus is judged on: the locked digits if the operator has
-   * pointed at them, otherwise the middle of the frame.
+   * The region focus is judged on: inside the guide box.
    *
    * Scoring the whole dashboard would defeat the purpose — a sharp steering
    * wheel and a blurred cluster average out to "sharp enough", and the
-   * steering wheel is not what anyone is reading.
+   * steering wheel is not what anyone is reading. The box makes this exact
+   * rather than a guess at the middle of the frame.
    */
   const focusRect = useCallback(() => {
     const video = videoRef.current!;
-    if (locked) return locked;
+    const guide = guideRect();
+    if (guide) return guide;
     const { videoWidth: vw, videoHeight: vh } = video;
     return { x: vw * 0.2, y: vh * 0.3, width: vw * 0.6, height: vh * 0.4 };
-  }, [locked]);
+  }, [guideRect]);
 
   /**
-   * The locked region in a captured frame's own coordinates.
+   * The guide box in a captured frame's own coordinates.
    *
-   * The lock is measured on the preview, and a `takePhoto()` still is neither
+   * The box is measured on the preview, and a `takePhoto()` still is neither
    * the same size nor necessarily the same shape — see `mapPreviewRectToFrame`
    * for why the shape is the part that used to go wrong.
    */
   const regionInFrame = useCallback(
     (canvas: HTMLCanvasElement): LockedRegion | null => {
       const video = videoRef.current;
-      if (!locked || !video?.videoWidth) return null;
+      const guide = guideRect();
+      if (!guide || !video?.videoWidth) return null;
       const mapped = mapPreviewRectToFrame(
         { width: video.videoWidth, height: video.videoHeight },
         { width: canvas.width, height: canvas.height },
-        locked,
+        guide,
       );
       if (!mapped || mapped.width < 16 || mapped.height < 8) return null;
       return mapped;
     },
-    [locked],
+    [guideRect],
   );
 
   /**
@@ -429,15 +418,16 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
   }
 
   /**
-   * Tap the preview: refocus there, and on the odometer screen, lock onto the
-   * digits under the tap.
+   * Tap the preview to refocus there.
    *
-   * The detector is what fails on a hard cluster — glare, an unusual layout,
-   * digits already filling the frame. The operator can always see the
-   * odometer, so letting them point at it turns the pipeline's weakest step
-   * into a gesture.
+   * This used to also run the text detector and lock onto whatever it found
+   * under the tap. That is gone: the detector picking the wrong line was a
+   * way to lose a readable photo entirely, and aiming the digits into the
+   * guide box says the same thing more reliably and without a round trip
+   * through a neural net. Focus is the half worth keeping — slow autofocus on
+   * the gate phones is the original complaint.
    */
-  async function handlePreviewTap(event: React.MouseEvent<HTMLDivElement>) {
+  function handlePreviewTap(event: React.MouseEvent<HTMLDivElement>) {
     const video = videoRef.current;
     if (!video || video.videoWidth === 0) return;
     const box = video.getBoundingClientRect();
@@ -464,46 +454,6 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
       });
     }
 
-    if (variant !== "odometer" || locking) return;
-    setLocking(true);
-    setLockMissed(false);
-    try {
-      const frame = cropVideoToCanvas(video, {
-        x: 0,
-        y: 0,
-        width: video.videoWidth,
-        height: video.videoHeight,
-      });
-      const found = await findDigitsNear(frame, point.x / video.videoWidth, point.y / video.videoHeight);
-      if (found) {
-        const region = {
-          x: found.x1,
-          y: found.y1,
-          width: found.x2 - found.x1,
-          height: found.y2 - found.y1,
-        };
-        setLocked(region);
-        // Score 0 is findDigitsNear's marker for a band around the tap rather
-        // than a detected line of text.
-        setLockDetected(found.score > 0);
-        setLockZoom(regionZoomTransform(video, region) ?? undefined);
-      } else {
-        // Leave any existing lock alone rather than dropping it on a stray tap.
-        setLockMissed(true);
-      }
-    } catch {
-      setLockMissed(true);
-    } finally {
-      setLocking(false);
-    }
-  }
-
-  function clearLock() {
-    setBlurred(null);
-    setLocked(null);
-    setLockDetected(true);
-    setLockZoom(undefined);
-    setLockMissed(false);
   }
 
   /**
@@ -577,7 +527,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
       candidates.push({ source, canvas, score: focusMetrics(regionForScoring(canvas)).normalised });
     };
     if (videoTrack) consider("still", await captureStillFrame(videoTrack));
-    consider("burst", await captureSharpestCrop(video, currentCropRect));
+    consider("burst", await captureSharpestCrop(video, fullFrameRect));
 
     if (videoTrack && focusRequest?.ok) void restoreContinuousFocus(videoTrack);
     if (candidates.length === 0) return;
@@ -624,7 +574,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
       }
       // The QR and photo paths read the live preview: a shutter round-trip and
       // a focus wait would slow them down for no gain.
-      const canvas = await captureSharpestCrop(video, currentCropRect);
+      const canvas = await captureSharpestCrop(video, fullFrameRect);
       if (canvas) commit(canvas);
     } finally {
       capturingRef.current = false;
@@ -660,7 +610,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
               to start. `autoPlay` is belt-and-braces next to the explicit
               play(): some WebViews never honour the call on a freshly attached
               srcObject. */}
-          <div className="h-full w-full transition-transform duration-300" style={lockZoom ?? undefined}>
+          <div className="h-full w-full">
             <video ref={videoRef} playsInline autoPlay muted className="h-full w-full object-cover" />
           </div>
         </div>
@@ -668,47 +618,35 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
         {variant === "frame" && (
           <div className="pointer-events-none absolute inset-8 rounded-xl border-2 border-dashed border-kiosk-accent/80" />
         )}
-        {variant === "odometer" && !locked && (
-          // No crop box by default: the reader finds the digits itself,
-          // wherever they sit. A fixed band had to be aimed, and on real
-          // dashboards the odometer turned up bottom-right, mid-left and dead
-          // centre. This outline is guidance only; nothing is cropped to it
-          // unless the operator taps to lock on.
-          <div className="pointer-events-none absolute inset-4 rounded-xl border border-dashed border-kiosk-accent/40" />
+        {variant === "odometer" && (
+          // The guide box. Aiming the digits into it does two jobs that the
+          // old tap-to-lock did badly: it tells the reader where to look
+          // without a detector that can pick the wrong line, and it keeps the
+          // speedometer's dial numbers out of shot — "80" and "100" merging
+          // into an odometer-shaped "80100" at 0.99 confidence is the one
+          // confident wrong read in the sample set.
+          //
+          // Wide and short, because an odometer is. Deliberately not small:
+          // a box that has to be filled from close up runs into the gate
+          // phones' minimum focus distance, which fails in a way that looks
+          // identical to the blur problem this all started with. The hint
+          // below points at the zoom slider for that reason.
+          //
+          // overlayRef measures it rather than any constant: the drawn box is
+          // the only definition of where it is, and it is what the guard aims
+          // at, so nothing else may disagree with it.
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            <div
+              ref={overlayRef}
+              className="aspect-[4/1] w-[82%] max-h-[38%] rounded-lg border-2 border-kiosk-accent/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]"
+            />
+          </div>
         )}
 
-        {variant === "odometer" && locked && (
+        {variant === "odometer" && (
           <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
-            <span className="flex items-center gap-1.5 rounded-full bg-kiosk-accent/90 px-3 py-1 text-xs font-medium text-white">
-              <Crosshair className="h-3.5 w-3.5" />
-              {lockDetected ? "Locked on these digits" : "Reading where you tapped"}
-            </span>
-          </div>
-        )}
-
-        {variant === "odometer" && locked && (
-          <button
-            type="button"
-            onClick={clearLock}
-            aria-label="Clear the locked region"
-            className="absolute left-3 top-3 flex h-10 w-10 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur active:scale-95"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        )}
-
-        {locking && (
-          <div className="pointer-events-none absolute inset-x-0 top-14 flex justify-center">
-            <span className="flex items-center gap-2 rounded-full bg-black/70 px-3 py-1 text-xs text-white">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Finding the digits…
-            </span>
-          </div>
-        )}
-
-        {lockMissed && !locking && (
-          <div className="pointer-events-none absolute inset-x-0 top-14 flex justify-center">
             <span className="rounded-full bg-black/70 px-3 py-1 text-xs text-white">
-              No digits found there — tap directly on them.
+              Fit the odometer digits inside the box
             </span>
           </div>
         )}
@@ -775,8 +713,8 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
             <p className="text-sm text-white">The photo came out too blurred to read.</p>
             <p className="text-xs text-kiosk-muted">
               {blurred.settled
-                ? "Move back a little — the digits may be closer than this camera can focus — then hold still and tap the digits again."
-                : "This camera needs a moment to focus. Rest the phone against the door frame, tap the digits, and wait for the ring to settle before capturing."}
+                ? "Move back a little and zoom in instead — the digits may be closer than this camera can focus — then hold still and capture again."
+                : "This camera needs a moment to focus. Rest the phone against the door frame, tap the digits to focus, and wait for the ring to settle before capturing."}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2">
               <button

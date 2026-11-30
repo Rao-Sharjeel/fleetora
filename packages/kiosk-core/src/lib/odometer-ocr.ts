@@ -215,104 +215,6 @@ function getDetSession(): Promise<ort.InferenceSession> {
   return detSession;
 }
 
-/**
- * The digit region nearest a point the operator tapped, in source pixels.
- *
- * The detector is the weak link in this pipeline — it is what fails on a
- * glare-washed cluster, and what collapses when the digits already fill the
- * frame. Letting the operator say "they are here" turns a failure into a
- * gesture: the person holding the phone can always see the odometer, and only
- * needs to point at it.
- *
- * `x`/`y` are normalised 0-1 in the source's own coordinates. A box containing
- * the point wins; failing that, the nearest box close enough to have been
- * aimed at, so a tap that lands just off the glyphs still works. Failing that
- * too, a band around the tap itself — see `bandAround`.
- *
- * Boxes are never returned on proximity alone. A dashboard is covered in text
- * a text detector is happy to box: the gauge scale's C/H and E/F lettering,
- * warning labels, badge type. On a real gate a tap on the odometer returned
- * the temperature/fuel panel sitting just above it, because that panel was the
- * nearest thing the detector had found and nothing checked whether it could
- * plausibly be a run of digits. `looksLikeDigits` is that check.
- */
-export async function findDigitsNear(
-  source: HTMLCanvasElement,
-  x: number,
-  y: number,
-): Promise<TextBox | null> {
-  const px = x * source.width;
-  const py = y * source.height;
-
-  const det = await getDetSession();
-  const boxes = mergeBoxes([await detectTextBoxes(det, source, source.width, source.height)]);
-  if (!boxes.length) return bandAround(source, px, py);
-
-  const area = (b: TextBox) => (b.x2 - b.x1) * (b.y2 - b.y1);
-  const containing = boxes.filter((b) => px >= b.x1 && px <= b.x2 && py >= b.y1 && py <= b.y2);
-  // Smallest containing box that could be a number: on a cluster the digits
-  // often sit inside a larger detected panel, and the tighter one is the line
-  // we want — but only while it still looks like a line of digits. Smallest
-  // alone picked out single glyphs of the gauge lettering.
-  const plausible = containing.filter((b) => looksLikeDigits(b, source));
-  if (plausible.length) return [...plausible].sort((a, b) => area(a) - area(b))[0];
-
-  const gapX = (b: TextBox) => Math.max(b.x1 - px, 0, px - b.x2);
-  const gapY = (b: TextBox) => Math.max(b.y1 - py, 0, py - b.y2);
-  // Only along the line, never across it. The case this branch exists for is a
-  // tap that landed just left or right of the glyphs, and allowing the same
-  // slack vertically is what let a tap on the odometer lock onto the gauge
-  // panel above it: on a cluster the rows are stacked close together, and
-  // "near" in a straight-line sense does not mean "the row they pointed at".
-  const sameLine = (b: TextBox) =>
-    looksLikeDigits(b, source) &&
-    gapY(b) <= (b.y2 - b.y1) * 0.3 &&
-    gapX(b) <= Math.min(source.width, source.height) / 8;
-  const nearest = boxes.filter(sameLine).sort((a, b) => gapX(a) - gapX(b))[0];
-
-  return nearest ?? bandAround(source, px, py);
-}
-
-/**
- * Whether a detected box could be a run of odometer digits.
- *
- * Shape only, and deliberately loose — this rules out the things that are
- * plainly not a number, not everything that isn't one. A six-digit odometer is
- * markedly wider than it is tall, and tall enough to be worth reading; single
- * letters on a gauge scale are near-square, and a thin strip of warning text
- * spans the cluster.
- */
-function looksLikeDigits(box: TextBox, source: HTMLCanvasElement): boolean {
-  const width = box.x2 - box.x1;
-  const height = box.y2 - box.y1;
-  if (height <= 0 || width <= 0) return false;
-  const aspect = width / height;
-  return aspect >= 1.6 && aspect <= 14 && height >= source.height * 0.015;
-}
-
-/**
- * A band across the tap, for when the detector found nothing usable there.
- *
- * The operator pointing at the odometer is better information than anything
- * else on offer: they can see it. Handing back a band centred on their finger
- * lets the recogniser try the right part of the picture even when the detector
- * could not box it — which is the failure this whole gesture exists to route
- * around, and is common on exactly the clusters that need it, where glare or
- * digits filling the frame defeat detection. Scored 0 to mark it as the
- * operator's guess rather than a detection.
- */
-function bandAround(source: HTMLCanvasElement, px: number, py: number): TextBox {
-  const halfHeight = source.height * 0.06;
-  const halfWidth = source.width * 0.26;
-  return {
-    x1: Math.max(0, px - halfWidth),
-    y1: Math.max(0, py - halfHeight),
-    x2: Math.min(source.width, px + halfWidth),
-    y2: Math.min(source.height, py + halfHeight),
-    score: 0,
-  };
-}
-
 /** Warms both models so the first capture isn't waiting on a download. */
 export function preloadOdometerModel(): void {
   Promise.all([getRecSession(), getDetSession()]).catch(() => {
@@ -413,24 +315,21 @@ function toWorkingSize(source: HTMLCanvasElement): HTMLCanvasElement {
 }
 
 /**
- * The operator's locked region as a box in the working image's coordinates.
+ * The guide box as a TextBox in the captured frame's own coordinates.
  *
- * Two things to get right. The region arrives in the captured frame's pixels
- * and `toWorkingSize` may have shrunk that frame, so it has to be rescaled or
- * it points somewhere else entirely. And it is clamped: a region that has
- * drifted off the frame is dropped rather than read as a sliver of edge.
+ * Clamped, and dropped outright if what survives is too small to be a number
+ * — a box that has drifted off the frame is better ignored than read as a
+ * sliver of edge.
  */
 function regionBox(
   input: HTMLCanvasElement,
-  source: HTMLCanvasElement,
   region: { x: number; y: number; width: number; height: number } | undefined,
 ): TextBox | null {
   if (!region || !input.width) return null;
-  const scale = source.width / input.width;
-  const x1 = Math.max(0, Math.round(region.x * scale));
-  const y1 = Math.max(0, Math.round(region.y * scale));
-  const x2 = Math.min(source.width, Math.round((region.x + region.width) * scale));
-  const y2 = Math.min(source.height, Math.round((region.y + region.height) * scale));
+  const x1 = Math.max(0, Math.round(region.x));
+  const y1 = Math.max(0, Math.round(region.y));
+  const x2 = Math.min(input.width, Math.round(region.x + region.width));
+  const y2 = Math.min(input.height, Math.round(region.y + region.height));
   if (x2 - x1 < 8 || y2 - y1 < 6) return null;
   return { x1, y1, x2, y2, score: 1 };
 }
@@ -843,26 +742,42 @@ export async function readOdometerOnDevice(
     // resolves on one box in the cheapest attempt instead of working through
     // a dashboard's worth of detected regions.
     const wholeFrame: TextBox = { x1: 0, y1: 0, x2: source.width, y2: source.height, score: 1 };
-    // The operator's own region first where there is one. It is the best prior
-    // available — the person holding the phone can see the odometer — but it is
-    // only a prior: the whole frame and the detected boxes follow it, so a lock
-    // that missed costs a few hundred milliseconds instead of the reading.
-    const tapped = regionBox(input, source, options.region);
-    const boxes = [...(tapped ? [tapped] : []), wholeFrame, ...rankBoxes(mergeBoxes(detected)).slice(0, MAX_BOXES)];
+    // The guide box first where the capture screen supplied one: it is the
+    // best prior available, because the guard aimed the digits into it. Still
+    // only a prior — the whole frame and the detected boxes follow it, so a
+    // roughly aimed shot costs a few hundred milliseconds rather than the
+    // reading. Measured on tools/odometer-eval's sample set: a well-framed
+    // crop reads 7/8 like the whole photo, a sloppily framed one 5/8, so the
+    // fallback is what makes the box safe to rely on.
+    //
+    // Read against `input`, not `source`: toWorkingSize has already shrunk
+    // the frame to WORK_LIMIT, and the recogniser resamples each crop to 48px
+    // high, so taking the box from the original pixels is the difference
+    // between resampling once and twice. That detail is the whole reason for
+    // framing the digits in the first place.
+    const guide = regionBox(input, options.region);
+    const reads: { from: HTMLCanvasElement; box: TextBox; forceContrast: boolean }[] = [
+      ...(guide ? [{ from: input, box: guide, forceContrast: true }] : []),
+      { from: source, box: wholeFrame, forceContrast: true },
+      ...rankBoxes(mergeBoxes(detected))
+        .slice(0, MAX_BOXES)
+        .map((box) => ({ from: source, box, forceContrast: false })),
+    ];
 
     allCandidates = [];
-    for (const box of boxes) {
+    for (const read of reads) {
       // Checked per box, not just per attempt: one attempt across several boxes
       // could already outrun the budget on its own, and the whole point of the
       // deadline is that the operator gets an answer either way.
       if (Date.now() - startedAt > DEADLINE_MS) break;
-      // Contrast variants are forced for the whole-frame box. Its paddings all
-      // clamp to the same rectangle, so without them its "variants" are three
-      // identical crops and the agreement check — the thing that catches a
-      // confident wrong read — passes vacuously. This matches what was
-      // measured in tools/odometer-eval, where every box gets a contrast pass.
-      const withContrast = attempt.withContrast || box === wholeFrame || box === tapped;
-      allCandidates.push(...(await readBox(rec, source, box, withContrast, options)));
+      // Contrast variants are forced for the whole-frame and guide boxes.
+      // Their paddings all clamp to the same rectangle, so without them their
+      // "variants" are three identical crops and the agreement check — the
+      // thing that catches a confident wrong read — passes vacuously. This
+      // matches what was measured in tools/odometer-eval, where every box gets
+      // a contrast pass.
+      const withContrast = attempt.withContrast || read.forceContrast;
+      allCandidates.push(...(await readBox(rec, read.from, read.box, withContrast, options)));
     }
     seenCandidates.push(...allCandidates);
 

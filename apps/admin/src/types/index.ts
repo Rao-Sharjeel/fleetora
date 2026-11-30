@@ -97,6 +97,33 @@ export interface OdometerIssue {
   lastKnownOdometer: number;
 }
 
+/** confident/unsure = a number went forward; rejected = read cleanly but
+ * refused as implausible; declined = nothing trustworthy was found. */
+export type OdometerReadOutcome = "confident" | "unsure" | "declined" | "rejected";
+
+/** One odometer capture a gate phone made, with the photo it read from.
+ * See backend fleet.OdometerRead. */
+export interface OdometerRead {
+  id: string;
+  vehicleId: string;
+  registrationNumber: string;
+  stage: "gate_out" | "gate_in" | "fuel";
+  /** The picture the reader actually worked from. */
+  photoUrl?: string | null;
+  /** Null when the reader declined. */
+  reading?: number | null;
+  outcome: OdometerReadOutcome;
+  reader: "on_device" | "server";
+  confidence?: number | null;
+  /** Which attempt at this capture step this was, counting from 1. */
+  attempt: number;
+  durationMs?: number | null;
+  /** The phone, as it was named when the picture was taken. */
+  deviceName: string;
+  guardName?: string | null;
+  capturedAt: string;
+}
+
 export type LicenceStatus = "valid" | "expiring_soon" | "expired";
 
 export interface Driver {

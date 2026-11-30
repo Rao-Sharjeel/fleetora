@@ -167,8 +167,8 @@ export function CaptureOdometerPage() {
         // What reliably helps is filling more of the frame with the digits and
         // pointing at them.
         setMessage(
-          "Couldn't read the odometer. Move closer so the digits fill more of the frame, tap directly on them, " +
-            "and use the light if the cluster is dim.",
+          "Couldn't read the odometer. Line the digits up inside the box so they fill it, " +
+            "using the zoom slider rather than moving closer, and use the light if the cluster is dim.",
         );
         // The most valuable row in the trail: the photo that defeated the
         // reader, kept so a gate that keeps failing can be looked at.
@@ -190,7 +190,8 @@ export function CaptureOdometerPage() {
     <KioskShell onBack={() => setStep("SCAN_VEHICLE")}>
       <h1 className="text-lg font-semibold">Capture Odometer Reading</h1>
       <p className="text-sm text-kiosk-muted">
-        Tap the odometer digits and the camera locks onto them. Use the zoom slider or the light if it helps.
+        Fit the odometer digits inside the box. Use the zoom slider to fill it rather than moving the phone closer,
+        and the light if the cluster is dim.
       </p>
       {message && <p className="rounded-lg bg-kiosk-danger/10 p-2 text-center text-sm text-kiosk-danger">{message}</p>}
       {busy ? (
@@ -199,7 +200,7 @@ export function CaptureOdometerPage() {
           Reading odometer…
         </div>
       ) : (
-        <CameraView variant="odometer" hint="Tap the odometer digits to lock on" onCapture={handleCapture} />
+        <CameraView variant="odometer" hint="Zoom so the digits fill the box, then capture" onCapture={handleCapture} />
       )}
       {!busy && (blocked || odometerAttempts >= ODOMETER_ATTEMPT_LIMIT) && (
         <button
