@@ -107,9 +107,10 @@ class PgDumpTests(SimpleTestCase):
 
 class ConfigurationTests(SimpleTestCase):
     @override_settings(B2_BACKUP_BUCKET_NAME="", AWS_S3_ACCESS_KEY_ID="k", AWS_S3_SECRET_ACCESS_KEY="s")
-    def test_no_bucket_means_not_configured(self):
-        # Never defaulted to the media bucket: its objects are presigned for
-        # browsers, and these dumps hold every tenant's data.
+    def test_no_bucket_at_all_means_not_configured(self):
+        # settings.py resolves B2_BACKUP_BUCKET_NAME to the media bucket when
+        # it is unset, so an empty value here means there is no bucket of any
+        # kind to write to — not merely that no separate one was named.
         self.assertFalse(services.is_configured())
 
     @override_settings(B2_BACKUP_BUCKET_NAME="drive-backups", AWS_S3_ACCESS_KEY_ID="", AWS_S3_SECRET_ACCESS_KEY="")
@@ -120,6 +121,17 @@ class ConfigurationTests(SimpleTestCase):
     def test_configured_when_bucket_and_credentials_are_present(self):
         self.assertTrue(services.is_configured())
         self.assertEqual(services.bucket_description(), "drive-backups/db/")
+
+    @override_settings(B2_BACKUP_BUCKET_NAME="drive-media", B2_BACKUP_PREFIX="db/",
+                       AWS_S3_ACCESS_KEY_ID="k", AWS_S3_SECRET_ACCESS_KEY="s")
+    def test_sharing_the_media_bucket_keeps_dumps_under_their_own_prefix(self):
+        # Sharing is the default now. The prefix is what stops dumps landing
+        # among the photos, and what list_backups scopes its listing to, so a
+        # bucket full of vehicle images never reads as a pile of backups.
+        self.assertTrue(services.is_configured())
+        self.assertEqual(services.bucket_description(), "drive-media/db/")
+        key = services._object_key(datetime(2026, 11, 30, 2, 30, tzinfo=dt_timezone.utc))
+        self.assertTrue(key.startswith("db/"))
 
 
 @override_settings(**CONFIGURED)
@@ -166,7 +178,7 @@ class RunBackupTests(TestCase):
         # The droplet must not accumulate dumps, least of all failed ones.
         self.assertFalse(os.path.exists(seen["path"]))
 
-    @override_settings(B2_BACKUP_BUCKET_NAME="")
+    @override_settings(B2_BACKUP_BUCKET_NAME="", AWS_S3_ACCESS_KEY_ID="", AWS_S3_SECRET_ACCESS_KEY="")
     def test_unconfigured_refuses_before_writing_a_row(self):
         with self.assertRaises(services.BackupError):
             services.run_backup()
@@ -279,7 +291,7 @@ class BackupApiTests(TenantAPITestCase):
         # isn't this endpoint's business.
         self.assertIn(self.client.get("/api/backups/").status_code, (401, 403))
 
-    @override_settings(B2_BACKUP_BUCKET_NAME="")
+    @override_settings(B2_BACKUP_BUCKET_NAME="", AWS_S3_ACCESS_KEY_ID="", AWS_S3_SECRET_ACCESS_KEY="")
     def test_unconfigured_says_so_rather_than_showing_an_empty_list(self):
         # "No backups yet" and "backups were never switched on" look identical
         # and mean very different things once the server is gone.
@@ -288,7 +300,7 @@ class BackupApiTests(TenantAPITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.data["configured"])
         self.assertEqual(response.data["backups"], [])
-        self.assertIn("B2_BACKUP_BUCKET_NAME", response.data["detail"])
+        self.assertIn("B2_KEY_ID", response.data["detail"])
 
     @override_settings(**CONFIGURED)
     def test_admin_starts_a_backup_and_gets_202(self):

@@ -78,11 +78,13 @@ def _prefix() -> str:
 
 def is_configured() -> bool:
     """
-    Whether backups can run at all.
+    Whether backups can run at all — which is to say, whether B2 is set up.
 
-    A separate bucket is required rather than defaulted to the media one. The
-    media bucket's objects are handed to browsers as presigned URLs, and a
-    database dump is not a thing to keep one misconfiguration away from that.
+    The backup bucket defaults to the media bucket (settings.B2_BACKUP_PREFIX
+    keeps the dumps in their own prefix), so in practice this asks whether
+    there are credentials to reach B2 with. Setting B2_BACKUP_BUCKET_NAME to a
+    separate bucket is still supported and is the safer arrangement if the
+    media bucket is ever made public-read.
     """
     return bool(_bucket() and settings.AWS_S3_ACCESS_KEY_ID and settings.AWS_S3_SECRET_ACCESS_KEY)
 

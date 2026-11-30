@@ -38,8 +38,9 @@ class DatabaseBackupView(APIView):
                     "destination": "",
                     "backups": [],
                     "detail": (
-                        "No backup bucket is configured. Set B2_BACKUP_BUCKET_NAME (and the B2 "
-                        "credentials) on the backend to enable database backups."
+                        "Backups need Backblaze B2 credentials on the backend (B2_KEY_ID and "
+                        "B2_APPLICATION_KEY). Dumps then go to the media bucket under its db/ "
+                        "prefix, or to B2_BACKUP_BUCKET_NAME if one is set."
                     ),
                 }
             )

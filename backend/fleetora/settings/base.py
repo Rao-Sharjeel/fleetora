@@ -178,12 +178,19 @@ AWS_DEFAULT_ACL = None
 AWS_QUERYSTRING_EXPIRE = 3600
 AWS_S3_FILE_OVERWRITE = False
 
-# --- Database backups: a separate B2 bucket ---------------------------------
-# Deliberately not defaulted to the media bucket. Media objects are handed to
-# browsers as presigned URLs; a dump of every tenant's data is not something to
-# keep one misconfiguration away from that. Unset means the backup screen says
-# it is not configured rather than quietly writing dumps next to the photos.
-B2_BACKUP_BUCKET_NAME = env("B2_BACKUP_BUCKET_NAME", default="")
+# --- Database backups -------------------------------------------------------
+# Defaults to the media bucket, under its own db/ prefix. That bucket is
+# private and its objects reach browsers only as presigned URLs built from a
+# model's own FileField, so nothing in the app can hand out a key under this
+# prefix — a dump is reachable only by something already holding the B2
+# credentials.
+#
+# The one thing that would change: making this bucket public-read, which is a
+# normal enough thing to do to a media bucket to serve images without
+# presigning. Do that and every dump becomes downloadable by anyone who can
+# guess a key. If that is ever on the table, set B2_BACKUP_BUCKET_NAME to a
+# separate private bucket first — the code needs nothing else.
+B2_BACKUP_BUCKET_NAME = env("B2_BACKUP_BUCKET_NAME", default="") or AWS_STORAGE_BUCKET_NAME
 B2_BACKUP_PREFIX = env("B2_BACKUP_PREFIX", default="db/")
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"

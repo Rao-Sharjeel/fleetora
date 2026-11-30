@@ -437,18 +437,27 @@ B2. Admin-only, and metadata-only: the list shows names, sizes and times, but
 nothing downloads a dump through the console, because one dump holds every
 tenant's data.
 
-It needs a bucket of its own — separate from the media bucket, whose objects
-are handed to browsers as presigned URLs — set in `backend/.env.production`:
+Dumps go to the media bucket by default, under a `db/` prefix of their own,
+using the same `B2_KEY_ID` / `B2_APPLICATION_KEY` as the photos. No extra
+setup is needed: backups work as soon as B2 does, and the screen only reports
+"not configured" if there are no B2 credentials at all.
+
+Sharing the bucket is safe while it stays private. Its objects only ever reach
+a browser as a presigned URL built from a model's own file field, so no code
+path in the app can serve something under `db/`, and a dump is reachable only
+by something already holding the B2 credentials.
+
+**The exception that matters:** if the media bucket is ever made public-read —
+a normal enough thing to do, to serve images without presigning — every dump
+becomes downloadable by anyone who can guess a key. Before doing that, point
+backups at a separate private bucket in `backend/.env.production`:
 
 ```
 B2_BACKUP_BUCKET_NAME=drive-backups
 B2_BACKUP_PREFIX=db/
 ```
 
-Until that is set, the screen says backups are not configured rather than
-showing an empty list. The B2 credentials are the same `B2_KEY_ID` /
-`B2_APPLICATION_KEY` the media bucket uses, so the application key must be
-scoped to reach both buckets.
+The application key must then be scoped to reach both buckets.
 
 `pg_dump` lives in the backend image, pinned to `postgresql-client-16` to
 match the `postgres:16` server (`docker-compose.prod.yml`). **Raise both
