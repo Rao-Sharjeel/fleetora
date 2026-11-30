@@ -26,6 +26,17 @@ def odometer_issue_photo_path(instance, filename):
     return f"odometer-issues/{connection.schema_name}/{instance.vehicle_id}/{filename}"
 
 
+def odometer_read_photo_path(instance, filename):
+    # Dated folders, unlike the other photo paths: this is the one bucket
+    # prefix that grows with every gate movement rather than with the fleet,
+    # and a retention sweep needs to be able to find a month without listing
+    # every vehicle.
+    return (
+        f"odometer-reads/{connection.schema_name}/"
+        f"{timezone.now():%Y/%m}/{instance.vehicle_id}/{filename}"
+    )
+
+
 class Driver(models.Model):
     class Status(models.TextChoices):
         ACTIVE = "active"
@@ -316,6 +327,97 @@ class OdometerIssue(models.Model):
 
 @receiver(models.signals.post_delete, sender=OdometerIssue)
 def delete_odometer_issue_photo(sender, instance, **kwargs):
+    if instance.photo:
+        instance.photo.delete(save=False)
+
+
+class OdometerRead(models.Model):
+    """Every odometer capture a gate phone made, with the photo it read from.
+
+    Until now the only odometer photo that reached the server was one a guard
+    gave up on (OdometerIssue). A successful read uploaded the number alone, so
+    nothing recorded what the camera actually saw — which meant a reading
+    nobody could check afterwards, and no way to tell a misreading phone from a
+    difficult cluster from a guard pointing at the wrong thing.
+
+    Declined reads are kept too, and matter more than the successes: a trail of
+    only the captures that worked cannot explain a gate where reading keeps
+    failing. `reading` is null for those.
+
+    This is a record of what happened, not an input to anything. Nothing reads
+    it back to make a decision, and a trip is never blocked by a failure to
+    file one.
+    """
+
+    class Stage(models.TextChoices):
+        GATE_OUT = "gate_out"
+        GATE_IN = "gate_in"
+        FUEL = "fuel"
+
+    class Outcome(models.TextChoices):
+        #: Read and trusted — the number went into the trip or fuel entry.
+        CONFIDENT = "confident"
+        #: Read, but with at least one digit below the confidence bar. The
+        #: flows show these for a person to confirm rather than discarding
+        #: them, so the trail has to be able to tell them apart afterwards.
+        UNSURE = "unsure"
+        #: Nothing trustworthy found. The photo is the useful part.
+        DECLINED = "declined"
+        #: Read cleanly but refused as implausible (below the vehicle's last
+        #: recorded reading, or a drum caught mid-roll). Worth separating:
+        #: these are reader successes and data-quality problems, and lumping
+        #: them in with declines hides a reader that is working fine.
+        REJECTED = "rejected"
+
+    class Reader(models.TextChoices):
+        #: PP-OCRv4 in the phone's browser — the normal path.
+        ON_DEVICE = "on_device"
+        #: The server's Tesseract fallback, used when the model won't load.
+        SERVER = "server"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    vehicle = models.ForeignKey(Vehicle, on_delete=models.CASCADE, related_name="odometer_reads")
+    stage = models.CharField(max_length=10, choices=Stage.choices)
+    photo = models.ImageField(upload_to=odometer_read_photo_path)
+    # Null when the reader declined. Not defaulted to anything: a trail that
+    # invents a number is worse than one that admits it has none.
+    reading = models.PositiveIntegerField(null=True, blank=True)
+    outcome = models.CharField(max_length=10, choices=Outcome.choices)
+    reader = models.CharField(max_length=10, choices=Reader.choices, default=Reader.ON_DEVICE)
+    # Mean per-digit confidence, 0-1. Null when there was no reading to score.
+    confidence = models.FloatField(null=True, blank=True)
+    # Which attempt at this one capture step this was, counting from 1 — so a
+    # cluster that only ever reads on the third try is visible as such.
+    attempt = models.PositiveSmallIntegerField(default=1)
+    # How long the read took on the phone. The reader has a 12s deadline, and
+    # a gate sitting near it is a different complaint from one misreading.
+    duration_ms = models.PositiveIntegerField(null=True, blank=True)
+
+    kiosk_device = models.ForeignKey(
+        "accounts.KioskDevice", null=True, blank=True, on_delete=models.SET_NULL, related_name="odometer_reads"
+    )
+    # A copy of the device's name at the time, not a substitute for the FK.
+    # SET_NULL above means retiring a phone would otherwise erase which phone
+    # every past reading came from, which is most of the point of this table.
+    device_name = models.CharField(max_length=120, blank=True, default="")
+    guard = models.ForeignKey(Guard, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    captured_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-captured_at"]
+        indexes = [
+            # The two questions asked of this table: "what has this vehicle's
+            # odometer looked like" and "is this phone misreading".
+            models.Index(fields=["vehicle", "-captured_at"]),
+            models.Index(fields=["kiosk_device", "-captured_at"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.get_stage_display()} {self.reading or '(declined)'} — {self.vehicle_id}"
+
+
+@receiver(models.signals.post_delete, sender=OdometerRead)
+def delete_odometer_read_photo(sender, instance, **kwargs):
     if instance.photo:
         instance.photo.delete(save=False)
 

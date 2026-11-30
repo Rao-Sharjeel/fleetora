@@ -2,7 +2,7 @@ from django.db import transaction
 from django.db.models import ProtectedError, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework import viewsets
+from rest_framework import mixins, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
@@ -10,7 +10,7 @@ from rest_framework.response import Response
 from accounts.access import PermissionRulesMixin, any_of, can_read, crud_rules
 from audit.models import AuditLogEntry
 from accounts.models import KioskDevice
-from fleet.models import Driver, FuelEntry, Guard, OdometerIssue, Trip, Vehicle
+from fleet.models import Driver, FuelEntry, Guard, OdometerIssue, OdometerRead, Trip, Vehicle
 from fleet.serializers import (
     DriverSerializer,
     FuelEntrySerializer,
@@ -18,6 +18,8 @@ from fleet.serializers import (
     GateOutSerializer,
     GuardSerializer,
     OdometerIssueSerializer,
+    OdometerReadCreateSerializer,
+    OdometerReadSerializer,
     ReadOdometerSerializer,
     ResolveOdometerIssueSerializer,
     SetAllowedToExitSerializer,
@@ -506,3 +508,37 @@ class OdometerIssueViewSet(PermissionRulesMixin, viewsets.ReadOnlyModelViewSet):
             )
 
         return Response(OdometerIssueSerializer(issue, context={"request": request}).data)
+
+
+class OdometerReadViewSet(PermissionRulesMixin, mixins.CreateModelMixin, viewsets.ReadOnlyModelViewSet):
+    """The trail of every odometer capture a gate phone made.
+
+    Create-and-read only. These are observations, and an observation that can
+    be edited afterwards is not worth keeping — the whole value of the trail is
+    that the photo and the number it produced sit together untouched.
+
+    Any paired gate device may file one, without naming which function it was
+    doing: the three flows are one app now, and refusing a trail entry over a
+    function binding would lose the record while changing nothing about what
+    the guard is allowed to do (the gate endpoints themselves still enforce it).
+    """
+
+    queryset = OdometerRead.objects.select_related("vehicle", "guard", "kiosk_device")
+    serializer_class = OdometerReadSerializer
+    filterset_fields = ["vehicle", "stage", "outcome", "kiosk_device"]
+
+    permission_rules = {
+        "list": can_read("odometer_reads"),
+        "retrieve": can_read("odometer_reads"),
+        "create": any_of(*GATE_ANY, kiosk=True),
+    }
+
+    def get_serializer_class(self):
+        return OdometerReadCreateSerializer if self.action == "create" else OdometerReadSerializer
+
+    def perform_create(self, serializer):
+        device = self.request.auth if isinstance(self.request.auth, KioskDevice) else None
+        # device_name is copied, not referenced: the FK is SET_NULL, so without
+        # this, retiring a phone would erase which phone every past reading
+        # came from — and "which phone" is half of what this table is for.
+        serializer.save(kiosk_device=device, device_name=device.name if device else "")

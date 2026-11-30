@@ -7,7 +7,9 @@ import {
   readOdometerOnDevice,
   preloadOdometerModel,
   ODOMETER_ATTEMPT_LIMIT,
+  logOdometerRead,
   type CaptureInfo,
+  type OdometerReadOutcome,
 } from "@fleetora/kiosk-core";
 import { useEntrySession } from "@/flows/entry/entry-session";
 
@@ -28,6 +30,7 @@ export function CaptureOdometerPage() {
   const odometerAttempts = useEntrySession((s) => s.odometerAttempts);
   const countOdometerAttempt = useEntrySession((s) => s.countOdometerAttempt);
   const vehicle = useEntrySession((s) => s.vehicle);
+  const guard = useEntrySession((s) => s.guard);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   // A reading that was read cleanly and rejected for going backwards. Retaking
@@ -50,6 +53,33 @@ export function CaptureOdometerPage() {
     // first the "Reading odometer…" state never gets painted — the camera
     // appeared to stay open for the whole read.
     await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    const startedAt = performance.now();
+    // The attempt this capture is: countOdometerAttempt() above has already
+    // run, but this render still holds the count from before it.
+    const attempt = odometerAttempts + 1;
+    // Which reader produced the verdict, and how sure it was. Set during the
+    // read below and read by fileRead afterwards.
+    let onDeviceRan = true;
+    let onDeviceConfidence: number | undefined;
+    /** Files this capture for the record. Called on every path out of the
+     * read, including the failures — a trail of only the captures that
+     * worked cannot explain a gate where reading keeps going wrong. Fire and
+     * forget: see logOdometerRead. */
+    const fileRead = (outcome: OdometerReadOutcome, value?: string) => {
+      if (!vehicle?.id || !dataUrl) return;
+      logOdometerRead({
+        vehicleId: vehicle.id,
+        guardId: guard?.id,
+        stage: "gate_in",
+        photo: dataUrl,
+        reading: value ? Number(value) : undefined,
+        outcome,
+        reader: onDeviceRan ? "on_device" : "server",
+        confidence: onDeviceConfidence,
+        attempt,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+    };
     try {
       // On-device first: it finds and reads the digits anywhere on the
       // cluster, and needs no round trip. The server stays as the fallback for
@@ -77,7 +107,9 @@ export function CaptureOdometerPage() {
         });
       } catch {
         modelRan = false;
+        onDeviceRan = false;
       }
+      onDeviceConfidence = onDevice?.confidence;
 
       const result = onDevice ?? (modelRan ? null : await readOdometerReading(dataUrl));
       const reading = result?.reading ?? "";
@@ -93,6 +125,9 @@ export function CaptureOdometerPage() {
           `Read ${Number(reading).toLocaleString()} km, which is below this vehicle's last recorded ${last} km. ` +
             "A new photo won't change that — report it so an administrator can check the vehicle's recorded reading.",
         );
+        // Read perfectly: a data-quality problem, not a reader failure, and
+        // the trail has to keep them apart or a working reader looks broken.
+        fileRead("rejected", reading);
         setBlocked(true);
         setBusy(false);
         return;
@@ -107,6 +142,7 @@ export function CaptureOdometerPage() {
           `Read ${Number(reading).toLocaleString()}_ — the last digit is mid-roll and can't be read from a photo. ` +
             "Report it so an administrator can record the exact reading.",
         );
+        fileRead("rejected", reading);
         setBlocked(true);
         setBusy(false);
         return;
@@ -134,10 +170,14 @@ export function CaptureOdometerPage() {
           "Couldn't read the odometer. Move closer so the digits fill more of the frame, tap directly on them, " +
             "and use the light if the cluster is dim.",
         );
+        // The most valuable row in the trail: the photo that defeated the
+        // reader, kept so a gate that keeps failing can be looked at.
+        fileRead("declined");
         setBusy(false);
         return;
       }
 
+      fileRead(confident ? "confident" : "unsure", reading);
       setOdometerCapture(dataUrl, reading, confident, onDevice?.uncertainPositions ?? []);
       setStep("READING_EXTRACTED");
     } catch (err) {

@@ -5,6 +5,7 @@ from fleet.views import (
     FuelEntryViewSet,
     GuardViewSet,
     OdometerIssueViewSet,
+    OdometerReadViewSet,
     TripViewSet,
     VehicleViewSet,
 )
@@ -16,5 +17,6 @@ router.register("guards", GuardViewSet, basename="guard")
 router.register("trips", TripViewSet, basename="trip")
 router.register("fuel-entries", FuelEntryViewSet, basename="fuel-entry")
 router.register("odometer-issues", OdometerIssueViewSet, basename="odometer-issue")
+router.register("odometer-reads", OdometerReadViewSet, basename="odometer-read")
 
 urlpatterns = router.urls

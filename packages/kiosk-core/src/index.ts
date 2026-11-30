@@ -40,6 +40,7 @@ export {
   createFuelEntry,
   createAlert,
   readOdometerReading,
+  logOdometerRead,
   getKioskDeviceSelf,
   releaseKioskDevice,
 } from "./lib/kiosk-api";
@@ -63,4 +64,7 @@ export type {
   AlertSeverity,
   CreateAlertPayload,
   OdometerReadingResult,
+  OdometerReadStage,
+  OdometerReadOutcome,
+  LogOdometerReadPayload,
 } from "./types";

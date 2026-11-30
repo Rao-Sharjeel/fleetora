@@ -45,6 +45,10 @@ READ_ACCESS: dict[str, tuple[str, ...]] = {
     "alerts": ("alerts.view", "dashboard.view"),
     "requisitions": ("requisitions.view",),
     "odometer_issues": ("odometer_issues.view",),
+    # The capture trail reuses the unreadable-odometer permission: same
+    # domain, same people, and a separate codename would need catalog and
+    # role plumbing to tell exactly the same group of users apart.
+    "odometer_reads": ("odometer_issues.view",),
     "audit": ("audit.view",),
     "settings": ("settings.view",),
 }

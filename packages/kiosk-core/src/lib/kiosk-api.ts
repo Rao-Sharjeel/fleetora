@@ -10,6 +10,7 @@ import type {
   PlannedTripLookup,
   CreateAlertPayload,
   OdometerReadingResult,
+  LogOdometerReadPayload,
 } from "../types";
 import { ApiError, apiGet, apiPost } from "./api-client";
 import type { KioskApp } from "../config";
@@ -65,6 +66,21 @@ export function createFuelEntry(payload: CreateFuelEntryPayload): Promise<FuelEn
  * the reading as a rough guess, not a final answer. */
 export function readOdometerReading(imageDataUrl: string): Promise<OdometerReadingResult> {
   return apiPost<OdometerReadingResult>("/vehicles/read-odometer/", { image: imageDataUrl });
+}
+
+/**
+ * Files one odometer capture for the record, and never gets in the way.
+ *
+ * Deliberately swallows its own failures. The guard is standing at a vehicle
+ * with the barrier down; a trail entry that failed to upload is a problem for
+ * later, and blocking or alarming them over it would trade the thing that
+ * matters for the thing that doesn't. Nothing awaits this.
+ */
+export function logOdometerRead(payload: LogOdometerReadPayload): void {
+  void apiPost("/odometer-reads/", payload).catch(() => {
+    // Nothing to do here and nobody to tell. The reading itself travels with
+    // the gate-out/gate-in/fuel call, which does surface its errors.
+  });
 }
 
 export async function createAlert(payload: CreateAlertPayload): Promise<void> {

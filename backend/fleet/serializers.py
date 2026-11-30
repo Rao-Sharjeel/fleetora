@@ -6,7 +6,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from common.serializers import Base64ImageField, SafePrimaryKeyRelatedField
-from fleet.models import Driver, FuelEntry, Guard, OdometerIssue, Trip, Vehicle, VehiclePhoto
+from fleet.models import Driver, FuelEntry, Guard, OdometerIssue, OdometerRead, Trip, Vehicle, VehiclePhoto
 from masterdata.models import GateMaster
 
 
@@ -656,3 +656,85 @@ class ResolveOdometerIssueSerializer(serializers.Serializer):
                 f"{value} is below the vehicle's last recorded reading ({floor})."
             )
         return value
+
+
+class OdometerReadCreateSerializer(serializers.ModelSerializer):
+    """What a gate phone files after each odometer capture.
+
+    Permissive on purpose. This is a record of something that already
+    happened, and the one thing worse than an incomplete trail is a gate that
+    cannot file a reading because the trail rejected it — so nothing here can
+    fail in a way that would matter to the guard standing at the vehicle.
+    `reading` is allowed to be absent (a decline) and is deliberately *not*
+    checked against the vehicle's last reading: a trail that quietly drops the
+    implausible readings would hide exactly the misreads it exists to catch.
+    """
+
+    vehicle_id = serializers.UUIDField(write_only=True)
+    guard_id = serializers.UUIDField(write_only=True, required=False, allow_null=True)
+    photo = Base64ImageField()
+
+    class Meta:
+        model = OdometerRead
+        fields = [
+            "id",
+            "vehicle_id",
+            "guard_id",
+            "stage",
+            "photo",
+            "reading",
+            "outcome",
+            "reader",
+            "confidence",
+            "attempt",
+            "duration_ms",
+        ]
+        read_only_fields = ["id"]
+
+    def validate(self, attrs):
+        try:
+            attrs["vehicle"] = Vehicle.objects.get(id=attrs.pop("vehicle_id"))
+        except Vehicle.DoesNotExist:
+            raise serializers.ValidationError({"vehicle_id": "Vehicle not found."})
+        guard_id = attrs.pop("guard_id", None)
+        attrs["guard"] = Guard.objects.filter(id=guard_id).first() if guard_id else None
+        if attrs.get("outcome") == OdometerRead.Outcome.DECLINED:
+            # A decline with a number attached is a contradiction, and the
+            # number would be the one thing nobody should trust.
+            attrs["reading"] = None
+        return attrs
+
+
+class OdometerReadSerializer(serializers.ModelSerializer):
+    """The trail as the admin app reads it back."""
+
+    vehicle_id = serializers.UUIDField(source="vehicle.id", read_only=True)
+    registration_number = serializers.CharField(source="vehicle.registration_number", read_only=True)
+    guard_name = serializers.CharField(source="guard.name", read_only=True, default=None)
+    photo_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = OdometerRead
+        fields = [
+            "id",
+            "vehicle_id",
+            "registration_number",
+            "stage",
+            "photo_url",
+            "reading",
+            "outcome",
+            "reader",
+            "confidence",
+            "attempt",
+            "duration_ms",
+            "device_name",
+            "guard_name",
+            "captured_at",
+        ]
+        read_only_fields = fields
+
+    def get_photo_url(self, obj: OdometerRead) -> str | None:
+        if not obj.photo:
+            return None
+        request = self.context.get("request")
+        return request.build_absolute_uri(obj.photo.url) if request else obj.photo.url

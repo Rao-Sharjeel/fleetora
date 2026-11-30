@@ -128,6 +128,29 @@ export interface OdometerReadingResult {
   confident: boolean;
 }
 
+export type OdometerReadStage = "gate_out" | "gate_in" | "fuel";
+/** confident/unsure = a number went forward; rejected = read cleanly but
+ * refused as implausible; declined = nothing trustworthy found. */
+export type OdometerReadOutcome = "confident" | "unsure" | "declined" | "rejected";
+
+/** One odometer capture, filed for the record — see backend fleet.OdometerRead.
+ * Sent after every capture including the failures, which are the ones that
+ * explain a gate where reading keeps going wrong. */
+export interface LogOdometerReadPayload {
+  vehicleId: string;
+  guardId?: string;
+  stage: OdometerReadStage;
+  /** The photo the reader worked from, as a data URL. */
+  photo: string;
+  /** Omitted when nothing was read. */
+  reading?: number;
+  outcome: OdometerReadOutcome;
+  reader: "on_device" | "server";
+  confidence?: number;
+  attempt: number;
+  durationMs?: number;
+}
+
 export type AlertType = "maintenance" | "tyre" | "document" | "fuel_exception" | "overdue_return" | "gate_exception";
 export type AlertSeverity = "info" | "warning" | "critical";
 

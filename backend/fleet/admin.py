@@ -1,9 +1,30 @@
 from django.contrib import admin
 
-from fleet.models import Driver, FuelEntry, Guard, Trip, Vehicle
+from fleet.models import Driver, FuelEntry, Guard, OdometerRead, Trip, Vehicle
 
 admin.site.register(Vehicle)
 admin.site.register(Driver)
 admin.site.register(Guard)
 admin.site.register(Trip)
 admin.site.register(FuelEntry)
+
+
+@admin.register(OdometerRead)
+class OdometerReadAdmin(admin.ModelAdmin):
+    """Somewhere to actually look at the trail until a console screen exists.
+
+    Read-only throughout: these are observations, and one that can be edited
+    is not worth keeping.
+    """
+
+    list_display = ("captured_at", "vehicle", "stage", "reading", "outcome", "device_name", "attempt")
+    list_filter = ("outcome", "stage", "reader", "kiosk_device")
+    search_fields = ("vehicle__registration_number", "device_name", "reading")
+    date_hierarchy = "captured_at"
+    readonly_fields = tuple(field.name for field in OdometerRead._meta.fields)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False

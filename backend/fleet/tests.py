@@ -1,5 +1,9 @@
+import base64
+import io
 from datetime import timedelta
 from decimal import Decimal
+
+from PIL import Image
 
 from django.test import SimpleTestCase
 from django.utils import timezone
@@ -7,7 +11,7 @@ from django.utils import timezone
 from accounts.models import KioskDevice, Permission, User
 from audit.models import AuditLogEntry
 from common.testing import TenantAPITestCase
-from fleet.models import Driver, FuelEntry, OdometerIssue, Trip, Vehicle
+from fleet.models import Driver, FuelEntry, OdometerIssue, OdometerRead, Trip, Vehicle
 from fleet.services import choose_reading
 
 
@@ -464,3 +468,144 @@ class KioskCapabilityTests(TenantAPITestCase):
     def test_a_key_allowing_fuel_can(self):
         response = self.post_fuel(self.device(["exit", "fuel"], "install-exit-fuel"))
         self.assertEqual(response.status_code, 201, response.data)
+
+
+def tiny_jpeg_data_url() -> str:
+    """A real, decodable 2x2 JPEG as a data URL.
+
+    Base64ImageField checks the decoded bytes with Pillow rather than trusting
+    the declared MIME type, so a fake string will not do here.
+    """
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), (20, 20, 20)).save(buffer, format="JPEG")
+    return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+class OdometerReadTrailTests(TenantAPITestCase):
+    """Every odometer capture a gate phone made, kept with its photo.
+
+    The trail exists to answer questions after the fact — was this reading
+    right, is this phone misreading, why does this gate keep failing — so the
+    tests are mostly about what it refuses to lose.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.vehicle = Vehicle.objects.create(
+            registration_number="LEA-9001", company="Head Office", make="Toyota", model="Corolla",
+            year=2021, colour="Silver", fuel_type=Vehicle.FuelType.PETROL,
+            expected_fuel_average_kmpl=13, current_odometer=324000,
+        )
+        self.device = KioskDevice.objects.create(tenant=self.tenant, name="Gate 1 phone", apps=["exit", "entry"])
+        self.device.installation_id = "install-trail"
+        self.device.save(update_fields=["installation_id"])
+
+    def file(self, **overrides):
+        payload = {
+            "vehicleId": str(self.vehicle.id),
+            "stage": "gate_out",
+            "photo": tiny_jpeg_data_url(),
+            "reading": 324219,
+            "outcome": "confident",
+            "reader": "on_device",
+            "confidence": 0.99,
+            "attempt": 1,
+            "durationMs": 2400,
+        }
+        payload.update(overrides)
+        for key in [k for k, v in payload.items() if v is None]:
+            payload.pop(key)
+        return self.client.post(
+            "/api/odometer-reads/",
+            payload,
+            format="json",
+            HTTP_X_KIOSK_API_KEY=self.device.api_key,
+            HTTP_X_KIOSK_INSTALL_ID=self.device.installation_id,
+        )
+
+    def test_a_successful_read_is_stored_with_its_photo_and_phone(self):
+        response = self.file()
+        self.assertEqual(response.status_code, 201, response.data)
+        read = OdometerRead.objects.get()
+        self.assertEqual(read.reading, 324219)
+        self.assertEqual(read.kiosk_device, self.device)
+        self.assertEqual(read.device_name, "Gate 1 phone")
+        # The photo is the point: a number nobody can check afterwards is what
+        # this table exists to stop.
+        self.assertTrue(read.photo)
+        self.assertTrue(read.photo.name.endswith(".jpeg") or read.photo.name.endswith(".jpg"))
+
+    def test_a_declined_read_is_kept_and_has_no_number(self):
+        # The rows that matter most: a trail of only the captures that worked
+        # cannot explain a gate where reading keeps failing.
+        response = self.file(outcome="declined", reading=None, confidence=None)
+        self.assertEqual(response.status_code, 201, response.data)
+        read = OdometerRead.objects.get()
+        self.assertIsNone(read.reading)
+        self.assertTrue(read.photo)
+
+    def test_a_decline_carrying_a_number_has_it_stripped(self):
+        # Contradictory input, and the number would be the one value in the
+        # row nobody should trust.
+        response = self.file(outcome="declined", reading=99999)
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertIsNone(OdometerRead.objects.get().reading)
+
+    def test_an_implausible_reading_is_still_recorded(self):
+        # Deliberately NOT validated against the vehicle's last reading. A
+        # trail that drops the implausible readings hides exactly the misreads
+        # it is there to catch — 80100 from a speedometer dial, say.
+        response = self.file(outcome="rejected", reading=80100)
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(OdometerRead.objects.get().reading, 80100)
+
+    def test_the_phone_is_named_even_after_the_device_is_deleted(self):
+        self.file()
+        self.device.delete()
+        read = OdometerRead.objects.get()
+        # SET_NULL on the FK would otherwise erase which phone every past
+        # reading came from, which is half of what the trail is for.
+        self.assertIsNone(read.kiosk_device)
+        self.assertEqual(read.device_name, "Gate 1 phone")
+
+    def test_an_unpaired_caller_is_refused(self):
+        response = self.client.post("/api/odometer-reads/", {}, format="json")
+        self.assertIn(response.status_code, (401, 403))
+        self.assertEqual(OdometerRead.objects.count(), 0)
+
+    def test_any_paired_gate_key_may_file_one(self):
+        # Not bound to a function: the three flows are one app, and refusing a
+        # trail entry over a binding loses the record while changing nothing
+        # about what the guard may actually do.
+        self.device.apps = ["fuel"]
+        self.device.save(update_fields=["apps"])
+        self.assertEqual(self.file(stage="gate_out").status_code, 201)
+
+    def test_the_trail_cannot_be_edited_or_deleted(self):
+        self.file()
+        read = OdometerRead.objects.get()
+        admin = self.make_user("trail-admin")
+        client = self.as_user(admin)
+        for method, kwargs in (("patch", {"reading": 1}), ("put", {"reading": 1}), ("delete", {})):
+            with self.subTest(method=method):
+                response = getattr(client, method)(
+                    f"/api/odometer-reads/{read.id}/", kwargs, format="json"
+                )
+                self.assertIn(response.status_code, (403, 405), response.status_code)
+        read.refresh_from_db()
+        self.assertEqual(read.reading, 324219)
+
+    def test_an_admin_reads_the_trail_back(self):
+        self.file()
+        admin = self.make_user("trail-reader")
+        response = self.as_user(admin).get("/api/odometer-reads/")
+        self.assertEqual(response.status_code, 200, response.data)
+        row = response.data["results"][0] if isinstance(response.data, dict) else response.data[0]
+        self.assertEqual(row["reading"], 324219)
+        self.assertEqual(row["deviceName"], "Gate 1 phone")
+        self.assertEqual(row["registrationNumber"], "LEA-9001")
+        self.assertTrue(row["photoUrl"])
+
+    def test_a_vehicle_that_does_not_exist_is_rejected(self):
+        response = self.file(vehicleId="00000000-0000-0000-0000-000000000000")
+        self.assertEqual(response.status_code, 400)
