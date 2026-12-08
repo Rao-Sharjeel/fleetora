@@ -14,6 +14,11 @@ import * as ort from "onnxruntime-web/wasm";
  * photos: identical answers on all 8, including the one it declines to read.
  * Neither shortcut works — 4-connectivity and axis-aligned boxes each produced
  * a *wrong* reading on a photo where this declines.
+ *
+ * This file is also kiosk-core's "./detect" entry point, separate from the
+ * index. A Web Worker running live detection must not import the index: that
+ * pulls in the React components and the DOM access they do at module scope,
+ * neither of which exists in a worker.
  */
 
 export interface TextBox {
@@ -159,10 +164,18 @@ function toDetectorInput(source: CanvasImageSource, sw: number, sh: number) {
   const width = Math.max(STRIDE, Math.round((sw * scale) / STRIDE) * STRIDE);
   const height = Math.max(STRIDE, Math.round((sh * scale) / STRIDE) * STRIDE);
 
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  // OffscreenCanvas when there is no document, so this can run in a Worker.
+  // Detection on live preview frames has to stay off the main thread — a
+  // ~250ms forward pass per frame visibly stalls the <video> otherwise — and
+  // this resize is the only part of detection that touched the DOM.
+  const canvas: OffscreenCanvas | HTMLCanvasElement =
+    typeof document === "undefined"
+      ? new OffscreenCanvas(width, height)
+      : Object.assign(document.createElement("canvas"), { width, height });
+  const ctx = canvas.getContext("2d", { willReadFrequently: true }) as
+    | CanvasRenderingContext2D
+    | OffscreenCanvasRenderingContext2D
+    | null;
   if (!ctx) throw new Error("Canvas 2D context unavailable.");
   // Canvas defaults to cheap smoothing, which is visibly worse than the
   // bilinear resampling the Python harness measured against — enough to flip a

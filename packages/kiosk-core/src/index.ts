@@ -27,6 +27,11 @@ export { useInstallPrompt } from "./hooks/use-install-prompt";
 export { decodeQr } from "./lib/barcode";
 export { toStoredJpeg, focusMetrics, FOCUS_FLOOR } from "./lib/frame-capture";
 export { readOdometerOnDevice, preloadOdometerModel } from "./lib/odometer-ocr";
+// Exported for the odometer lab (apps/kiosk/odo-lab.html), which needs to
+// report what a given phone's camera can actually do — zoom range above all,
+// since hardware zoom is the operator-side answer to a steering-wheel standoff.
+export { readCapabilities, setZoom } from "./lib/camera-controls";
+export type { CameraCapabilities } from "./lib/camera-controls";
 export type { OdometerReading as OnDeviceOdometerReading, DigitReading, ReadOdometerOptions } from "./lib/odometer-ocr";
 export { formatTimestamp } from "./lib/format";
 export { ApiError } from "./lib/api-client";
