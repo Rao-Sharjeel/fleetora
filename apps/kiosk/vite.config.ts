@@ -5,18 +5,33 @@ import { VitePWA } from "vite-plugin-pwa";
 import path from "node:path";
 import { execSync } from "node:child_process";
 
-/** The commit this bundle was built from, shown on the lab page.
+/**
+ * Which build this bundle is, shown on the lab page.
  *
- *  Without it there is no way to tell from a gate phone which version is
- *  running, and "the new behaviour is missing" and "you are looking at the old
- *  build" are indistinguishable from the outside. */
+ * Without it there is no way to tell from a gate phone which version is
+ * running, and "the new behaviour is missing" and "you are looking at the old
+ * build" are indistinguishable from the outside.
+ *
+ * The commit is only available when a repository is in the build context, and
+ * production's is not: deploy-prod.yml builds inside Docker on the server, so
+ * there is no .git and no GITHUB_SHA there. The build time alone still answers
+ * the question that matters — whether the page is the build just deployed —
+ * and threading a sha through compose to label it more precisely would mean
+ * changing production's build for a diagnostic chip. So the time is the
+ * fallback and it says so, rather than claiming to be a dev build.
+ */
 function buildStamp(): string {
-  try {
-    const sha = execSync("git rev-parse --short HEAD", { encoding: "utf-8" }).trim();
-    return `${sha} ${new Date().toISOString().slice(0, 16).replace("T", " ")}`;
-  } catch {
-    return `dev ${new Date().toISOString().slice(0, 16).replace("T", " ")}`;
-  }
+  const at = new Date().toISOString().slice(0, 16).replace("T", " ");
+  const sha =
+    process.env.GITHUB_SHA?.slice(0, 7) ??
+    (() => {
+      try {
+        return execSync("git rev-parse --short HEAD", { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      } catch {
+        return "";
+      }
+    })();
+  return sha ? `${sha} built ${at} UTC` : `built ${at} UTC`;
 }
 
 export default defineConfig({
