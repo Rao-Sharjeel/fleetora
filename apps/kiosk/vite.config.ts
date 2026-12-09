@@ -3,6 +3,21 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { VitePWA } from "vite-plugin-pwa";
 import path from "node:path";
+import { execSync } from "node:child_process";
+
+/** The commit this bundle was built from, shown on the lab page.
+ *
+ *  Without it there is no way to tell from a gate phone which version is
+ *  running, and "the new behaviour is missing" and "you are looking at the old
+ *  build" are indistinguishable from the outside. */
+function buildStamp(): string {
+  try {
+    const sha = execSync("git rev-parse --short HEAD", { encoding: "utf-8" }).trim();
+    return `${sha} ${new Date().toISOString().slice(0, 16).replace("T", " ")}`;
+  } catch {
+    return `dev ${new Date().toISOString().slice(0, 16).replace("T", " ")}`;
+  }
+}
 
 export default defineConfig({
   plugins: [
@@ -13,6 +28,19 @@ export default defineConfig({
       includeAssets: ["favicon.svg", "apple-touch-icon.png"],
       workbox: {
         globPatterns: ["**/*.{js,css,html,ico,png,svg,wasm,onnx}"],
+        // The lab is never served from the precache.
+        //
+        // It is a diagnostic page, and a diagnostic page that can be a version
+        // behind is worse than no page at all: it reports on a build that is
+        // not the one deployed, and the reader disagreeing with the page is
+        // the entire class of problem it exists to investigate. Precached, the
+        // first load after a deploy answers from the old cache — so someone
+        // who opened the lab before a change would be shown the version
+        // without it and reasonably conclude the change does not work.
+        //
+        // Its model and WASM runtime stay precached under their own patterns,
+        // so this costs the lab only its own HTML over the network.
+        globIgnores: ["**/odo-lab.html"],
         // Without this the service worker answers /odo-lab.html with the
         // kiosk's own index.html, because navigateFallback treats every
         // navigation as an SPA route. The lab is a separate document, not a
@@ -39,6 +67,9 @@ export default defineConfig({
       },
     }),
   ],
+  define: {
+    __BUILD_STAMP__: JSON.stringify(buildStamp()),
+  },
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "./src"),

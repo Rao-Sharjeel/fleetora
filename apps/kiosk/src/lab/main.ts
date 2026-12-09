@@ -83,6 +83,10 @@ const zoomEl = document.getElementById("zoom") as HTMLInputElement;
 const zoomVal = document.getElementById("zoomv")!;
 const sizeEl = document.getElementById("boxsize") as HTMLInputElement;
 const sizeVal = document.getElementById("boxsizev")!;
+const camEl = document.getElementById("camera") as HTMLSelectElement;
+const stillEl = document.getElementById("stillsrc") as HTMLSelectElement;
+
+declare const __BUILD_STAMP__: string;
 
 function log(line: string): void {
   logEl.textContent = `${new Date().toLocaleTimeString()}  ${line}\n${logEl.textContent}`;
@@ -142,14 +146,51 @@ function cropWithPadding(source: HTMLCanvasElement, region: Region, padY = 0.15)
 
 let track: MediaStreamTrack | null = null;
 let imageCapture: ImageCapture | null = null;
+let stream: MediaStream | null = null;
 
-async function startCamera(): Promise<void> {
+/**
+ * Lists the back cameras so one can be pinned.
+ *
+ * A phone with three rear lenses does not present them as one camera. Chrome
+ * exposes each physical lens as its own device *and*, on some builds, a
+ * logical multi-camera that switches between them by itself. facingMode:
+ * "environment" picks whichever of those the browser prefers, and that choice
+ * is not guaranteed to be the main lens — on several phones it is the
+ * ultra-wide, whose shorter focal length puts far fewer pixels on an odometer
+ * at arm's length than the main sensor would.
+ *
+ * Labels are only available after permission has been granted, which is why
+ * this runs after getUserMedia rather than before it.
+ */
+async function listCameras(current: string | undefined): Promise<void> {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cams = devices.filter((d) => d.kind === "videoinput");
+    camEl.replaceChildren();
+    for (const cam of cams) {
+      const opt = document.createElement("option");
+      opt.value = cam.deviceId;
+      opt.textContent = cam.label || `camera ${cam.deviceId.slice(0, 6)}`;
+      opt.selected = cam.deviceId === current;
+      camEl.append(opt);
+    }
+    camEl.disabled = cams.length < 2;
+    log(`${cams.length} video device(s): ${cams.map((c) => c.label || "unlabelled").join(" | ")}`);
+  } catch (err) {
+    log(`enumerateDevices failed: ${String(err)}`);
+  }
+}
+
+async function startCamera(deviceId?: string): Promise<void> {
   // The kiosk's own constraints, so the preview measured here is the preview
   // the gate gets — including the 1920x1080 ideal, which is what the still
   // falls back to when ImageCapture is missing.
-  const stream = await navigator.mediaDevices.getUserMedia({
+  for (const t of stream?.getTracks() ?? []) t.stop();
+  stream = await navigator.mediaDevices.getUserMedia({
     video: {
-      facingMode: "environment",
+      // A pinned device wins over facingMode, so a phone that defaults to the
+      // wrong lens can be aimed at the right one by hand.
+      ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: "environment" }),
       width: { ideal: 1920 },
       height: { ideal: 1080 },
       advanced: [{ focusMode: "continuous" } as MediaTrackConstraintSet],
@@ -167,6 +208,21 @@ async function startCamera(): Promise<void> {
       log(`ImageCapture unavailable: ${String(err)}`);
     }
   }
+
+  const settings = track?.getSettings() ?? {};
+  await listCameras(settings.deviceId);
+  camEl.onchange = () => { void begin(camEl.value); };
+
+  // Which lens this actually is, in the page rather than only in a devtools
+  // session that nobody has attached to a gate phone.
+  log(
+    `track "${track?.label ?? "?"}" ${settings.width}x${settings.height}` +
+    `@${settings.frameRate ? Number(settings.frameRate).toFixed(0) : "?"}fps` +
+    (settings.deviceId ? ` id ${settings.deviceId.slice(0, 8)}` : ""),
+  );
+  // A track that ends silently is indistinguishable from a reader that never
+  // produces a digit, and both have happened on this page.
+  if (track) track.onended = () => log("camera track ended");
 
   const caps = readCapabilities(track);
   if (caps.zoom && track) {
@@ -196,24 +252,73 @@ let paused = false;
 let seq = 0;
 let frames = 0;
 let lastPass: ReadResponse | null = null;
+let sentAt = 0;
+let stalls = 0;
 const timings: number[] = [];
 
-worker.onmessage = (event: MessageEvent<ReadResponse>) => {
+/**
+ * The last few raw per-frame answers.
+ *
+ * Without this the page cannot tell apart the two reasons a number fails to
+ * appear — the recogniser returning nothing, and the stabiliser refusing to
+ * show what it returns — and those call for opposite fixes. The first is about
+ * the box, the lens or the focus; the second is about thresholds.
+ */
+const raw: string[] = [];
+
+/**
+ * How long a single pass may be outstanding before the loop gives up on it.
+ *
+ * `busy` is what stops frames piling up behind a slow recogniser, and a
+ * response that never arrives therefore stops the loop dead: no frames, no
+ * number, no error. Every path that can lose a response now clears it, and
+ * this is the backstop for the ones that have not been thought of. Generous,
+ * because the first pass on a cold phone also pays for compiling the model.
+ */
+const PASS_TIMEOUT_MS = 20_000;
+
+function finishPass(): void {
   busy = false;
+  sentAt = 0;
+}
+
+worker.onmessage = (event: MessageEvent<ReadResponse>) => {
+  finishPass();
   frames++;
   const pass = event.data;
   if (pass.error) { log(`read error: ${pass.error}`); return; }
   lastPass = pass;
   timings.push(pass.ms);
   if (timings.length > 30) timings.shift();
+  raw.unshift(pass.reading || `·${pass.digits}d`);
+  if (raw.length > 6) raw.pop();
   stabiliser.push(pass.reading, pass.confidence);
+};
+
+// A module worker that fails to load — a missing chunk, a bad MIME type, an
+// import that resolves in dev and not in the build — fires this and never a
+// message. Unhandled, that is the quietest possible version of "no digits
+// appear": the page looks alive, the preview runs, and the counter sits at 0.
+worker.onerror = (event: ErrorEvent) => {
+  finishPass();
+  log(`WORKER FAILED: ${event.message || "load or runtime error"} ${event.filename ?? ""}`);
+};
+worker.onmessageerror = () => {
+  finishPass();
+  log("worker could not deserialise a frame");
 };
 
 function pump(): void {
   requestAnimationFrame(pump);
   draw();
+  if (busy && sentAt && performance.now() - sentAt > PASS_TIMEOUT_MS) {
+    stalls++;
+    log(`pass ${seq - 1} never came back after ${PASS_TIMEOUT_MS / 1000}s — restarting the loop`);
+    finishPass();
+  }
   if (busy || paused || !video.videoWidth) return;
   busy = true;
+  sentAt = performance.now();
 
   // The box, at the preview's native scale, straight to the recogniser. No
   // downscale on the way in: a small box needs none, which is the entire
@@ -221,9 +326,17 @@ function pump(): void {
   const box = guideBoxIn(video.videoWidth, video.videoHeight);
   const crop = canvasOf(box.width, box.height);
   ctxOf(crop).drawImage(video, box.x, box.y, box.width, box.height, 0, 0, crop.width, crop.height);
-  void createImageBitmap(crop).then((bitmap) => {
-    worker.postMessage({ bitmap, seq: seq++ } satisfies ReadRequest, [bitmap]);
-  });
+  createImageBitmap(crop).then(
+    (bitmap) => {
+      worker.postMessage({ bitmap, seq: seq++ } satisfies ReadRequest, [bitmap]);
+    },
+    (err: unknown) => {
+      // Rejects while the page is backgrounded, and on a track that has just
+      // ended. Leaving `busy` set here froze the loop for good.
+      finishPass();
+      log(`frame grab failed: ${String(err)}`);
+    },
+  );
 }
 
 function draw(): void {
@@ -281,7 +394,12 @@ function drawReadout(
   ctx.textAlign = "center";
   ctx.textBaseline = "alphabetic";
 
-  const text = stable ? stable.reading : "— — — — — —";
+  // A dim candidate rather than a row of dashes while frames are still
+  // agreeing. Dashes say "nothing is being read", which is a different and
+  // much worse fact than "two of three frames so far agree", and confusing
+  // them sends someone looking for a camera fault that is not there.
+  const settling = stable ? null : stabiliser.pending();
+  const text = stable ? stable.reading : settling ? settling.reading : "— — — — — —";
   const baseline = box.y - unit * 9;
   const metrics = ctx.measureText(text);
   const padX = unit * 6;
@@ -298,8 +416,18 @@ function drawReadout(
   );
   ctx.fill();
 
-  ctx.fillStyle = stable ? "#4ade80" : "rgba(255,255,255,0.5)";
+  ctx.fillStyle = stable ? "#4ade80" : settling ? "rgba(251,191,36,0.75)" : "rgba(255,255,255,0.5)";
   ctx.fillText(text, overlay.width / 2, baseline);
+
+  if (settling) {
+    ctx.font = `600 ${size * 0.3}px ui-monospace, Menlo, monospace`;
+    ctx.fillStyle = "rgba(253,230,138,0.8)";
+    ctx.fillText(
+      `settling — ${settling.agree} of ${settling.needed} frames`,
+      overlay.width / 2,
+      baseline + size * 0.42,
+    );
+  }
 
   if (stable) {
     // How much agreement is behind it, so a number that is merely winning a
@@ -329,7 +457,13 @@ function paintStats(): void {
     ["conf", lastPass?.confidence ? lastPass.confidence.toFixed(2) : "—"],
     ["weakest", lastPass?.weakest ? lastPass.weakest.toFixed(2) : "—"],
     ["rec input", lastPass ? `${lastPass.input.width}x${lastPass.input.height}` : "—"],
+    // The raw stream, newest first. "·6d" means the pass decoded six digits
+    // that were then rejected as implausible, which looks nothing like a run
+    // of blanks even though both show an empty readout.
+    ["raw", raw.length ? raw.join(" ") : "—"],
   ];
+  if (stalls) chips.push(["stalls", String(stalls)]);
+  chips.push(["build", typeof __BUILD_STAMP__ === "string" ? __BUILD_STAMP__ : "?"]);
   statsEl.innerHTML = chips
     .map(([k, v]) => `<span class="stat">${k} <b>${v}</b></span>`)
     .join("");
@@ -337,23 +471,73 @@ function paintStats(): void {
 
 // --- capture ---------------------------------------------------------------
 
-/** The full-resolution still, the way frame-capture.ts gets it. */
-async function grabStill(): Promise<HTMLCanvasElement> {
-  if (imageCapture) {
-    try {
-      const blob = await imageCapture.takePhoto();
-      const bitmap = await createImageBitmap(blob);
-      const c = canvasOf(bitmap.width, bitmap.height);
-      ctxOf(c).drawImage(bitmap, 0, 0);
-      bitmap.close();
-      return c;
-    } catch (err) {
-      log(`takePhoto failed, using the preview frame: ${String(err)}`);
-    }
-  }
+/** The current preview frame, whole. */
+function grabPreview(): HTMLCanvasElement {
   const c = canvasOf(video.videoWidth, video.videoHeight);
   ctxOf(c).drawImage(video, 0, 0);
   return c;
+}
+
+/** The full-resolution still, the way frame-capture.ts gets it. */
+async function grabPhoto(): Promise<HTMLCanvasElement | null> {
+  if (!imageCapture) return null;
+  try {
+    const blob = await imageCapture.takePhoto();
+    const bitmap = await createImageBitmap(blob);
+    const c = canvasOf(bitmap.width, bitmap.height);
+    ctxOf(c).drawImage(bitmap, 0, 0);
+    bitmap.close();
+    return c;
+  } catch (err) {
+    log(`takePhoto failed: ${String(err)}`);
+    return null;
+  }
+}
+
+/** A small view of a whole frame, for comparing one against the other. */
+function thumbOf(source: HTMLCanvasElement, width = 320): HTMLImageElement {
+  const c = canvasOf(width, (source.height / source.width) * width);
+  ctxOf(c).drawImage(source, 0, 0, c.width, c.height);
+  const img = document.createElement("img");
+  img.src = c.toDataURL("image/jpeg", 0.8);
+  img.style.imageRendering = "auto";
+  return img;
+}
+
+/**
+ * Whether the still and the preview plausibly came from the same lens.
+ *
+ * takePhoto() is not obliged to photograph what the preview shows. On a phone
+ * with several rear cameras the browser may serve the preview off one physical
+ * sensor and the still off another, and even on a single sensor the still is
+ * commonly the full 4:3 frame while the preview is a 16:9 crop of it. Either
+ * way the guide box stops meaning what the operator aimed it at, because the
+ * box is placed as a fraction of the frame and a fraction of a different field
+ * of view is a different part of the world.
+ *
+ * Aspect alone cannot prove a lens change — a 4:3 still off the same sensor is
+ * both legitimate and common — so this reports what it can measure and leaves
+ * the verdict to the two thumbnails beside it. The box mapping assumes a
+ * shared centre and a shared horizontal field of view, which is what holds for
+ * a 16:9 preview cropped from a 4:3 sensor; it does not hold across lenses,
+ * and that is exactly the case worth seeing.
+ */
+function compareFrames(preview: HTMLCanvasElement, still: HTMLCanvasElement): string {
+  const pa = preview.width / preview.height;
+  const sa = still.width / still.height;
+  const ratio = still.width / preview.width;
+  const parts = [
+    `preview ${preview.width}x${preview.height} (${pa.toFixed(2)}:1)`,
+    `still ${still.width}x${still.height} (${sa.toFixed(2)}:1)`,
+    `x${ratio.toFixed(2)} wider`,
+  ];
+  if (Math.abs(pa - sa) > 0.02) {
+    parts.push(
+      `<span class="warn">different aspect — the box maps by horizontal field of view, ` +
+      `so a still that is not a vertical crop of the preview will be aimed wrong</span>`,
+    );
+  }
+  return parts.join(" · ");
 }
 
 function describe(read: OnDeviceOdometerReading | null): string {
@@ -368,60 +552,120 @@ function describe(read: OnDeviceOdometerReading | null): string {
   return `<span class="big ${cls}">${read.reading}</span><br>conf ${read.confidence.toFixed(2)} — ${flags.join("; ")}`;
 }
 
+/** One crop, read by the authoritative reader, reported as a card. */
+async function readCrop(
+  label: string, whole: HTMLCanvasElement, note: string,
+): Promise<{ card: HTMLElement; read: OnDeviceOdometerReading | null }> {
+  const box = guideBoxIn(whole.width, whole.height);
+  const crop = cropWithPadding(whole, box);
+  const started = performance.now();
+  let read: OnDeviceOdometerReading | null = null;
+  let failure = "";
+  try {
+    read = await readOdometerOnDevice(crop, {
+      region: { x: 0, y: 0, width: crop.width, height: crop.height },
+    });
+  } catch (err) {
+    failure = String(err);
+  }
+  const ms = performance.now() - started;
+  const focus = focusMetrics(crop);
+
+  const card = document.createElement("div");
+  card.className = "result";
+  card.innerHTML =
+    `<h3>${label}</h3>` +
+    `<div>${failure ? `<span class="bad">error: ${failure}</span>` : describe(read)}</div>` +
+    `<div style="margin-top:4px;color:#94a3b8">${note}<br>` +
+    `crop ${crop.width}x${crop.height} — read ${ms.toFixed(0)}ms — ` +
+    `sharpness ${focus.normalised.toFixed(3)} (lap ${focus.laplacian.toFixed(0)}) — ` +
+    `digit height is the box height, ~${box.height.toFixed(0)}px</div>`;
+  const img = document.createElement("img");
+  img.src = crop.toDataURL("image/png");
+  card.append(img);
+  return { card, read };
+}
+
+/**
+ * Capture reads the preview frame and the still, and reports both.
+ *
+ * It used to read only the still, which made the lens question invisible: a
+ * still from a different camera than the preview produces a crop of the wrong
+ * part of the scene, and a crop of the wrong part of the scene is
+ * indistinguishable from a reader that simply failed. Reading both separates
+ * those, and because resolution was never the binding constraint — a crop the
+ * digits fill reads correctly down to 12px digits — the preview frame is a
+ * legitimate answer here, not a degraded fallback.
+ */
 captureBtn.onclick = async () => {
   captureBtn.disabled = true;
   paused = true;
   const live = stabiliser.value();
   resultsEl.replaceChildren();
 
-  const card = document.createElement("div");
-  card.className = "result";
-  card.innerHTML = `<h3>full reader on the box crop</h3><div>reading…</div>`;
-  resultsEl.append(card);
-
   try {
-    const still = await grabStill();
-    const scale = still.width / video.videoWidth;
-    const box = guideBoxIn(still.width, still.height);
-    const crop = cropWithPadding(still, box);
-    log(`still ${still.width}x${still.height} (preview x${scale.toFixed(2)}), box crop ${crop.width}x${crop.height}`);
+    const preview = grabPreview();
+    const wantPhoto = stillEl.value !== "preview";
+    const still = wantPhoto ? await grabPhoto() : null;
 
-    const started = performance.now();
-    let read: OnDeviceOdometerReading | null = null;
-    let failure = "";
-    try {
-      read = await readOdometerOnDevice(crop, {
-        region: { x: 0, y: 0, width: crop.width, height: crop.height },
-      });
-    } catch (err) {
-      failure = String(err);
+    // The preview first, because it is the frame the live readout was reading
+    // and the only one whose framing is certainly what the operator saw.
+    const previewRead = await readCrop(
+      "preview frame · the box as aimed", preview,
+      `${preview.width}x${preview.height} — the same pixels the live readout used`,
+    );
+    resultsEl.append(previewRead.card);
+
+    if (still) {
+      const stillRead = await readCrop(
+        "still via takePhoto", still, compareFrames(preview, still),
+      );
+      resultsEl.append(stillRead.card);
+
+      // Two whole frames, side by side. If the still came off another lens the
+      // field of view differs visibly here, which is a thing to see rather
+      // than to infer from numbers.
+      const cmp = document.createElement("div");
+      cmp.className = "result";
+      cmp.innerHTML = `<h3>same lens? whole frames, preview then still</h3>`;
+      const pair = document.createElement("div");
+      pair.className = "row";
+      pair.append(thumbOf(preview), thumbOf(still));
+      cmp.append(pair);
+      const verdict =
+        previewRead.read && stillRead.read && previewRead.read.reading !== stillRead.read.reading
+          ? `<span class="bad">the two frames read differently (${previewRead.read.reading} vs ${stillRead.read.reading})</span>`
+          : previewRead.read && !stillRead.read
+            ? `<span class="warn">the preview read and the still declined — the still is not framed where the box was aimed</span>`
+            : `<span>both frames agree, or both declined</span>`;
+      cmp.insertAdjacentHTML("beforeend", `<div style="margin-top:6px">${verdict}</div>`);
+      resultsEl.append(cmp);
+      log(`still ${still.width}x${still.height} vs preview ${preview.width}x${preview.height}`);
+    } else if (wantPhoto) {
+      resultsEl.insertAdjacentHTML(
+        "beforeend",
+        `<div class="result"><h3>still via takePhoto</h3><div class="warn">unavailable on this browser — the preview frame is the capture</div></div>`,
+      );
     }
-    const ms = performance.now() - started;
-    const focus = focusMetrics(crop);
 
     // Whether the live aid and the authoritative read agree is the single most
     // useful thing this page reports: a live number that is reliably right is
     // worth building on, and one that is confidently wrong is a reason not to
     // put it in front of an operator at all.
+    const authoritative = previewRead.read;
     const agreement = !live
       ? `<span class="warn">no live number was settled</span>`
-      : read && read.reading === live.reading
+      : authoritative && authoritative.reading === live.reading
         ? `<span class="ok">live readout agreed (${live.reading})</span>`
-        : `<span class="bad">live said ${live.reading}, reader said ${read?.reading ?? "declined"}</span>`;
-
-    card.innerHTML =
-      `<h3>full reader on the box crop</h3>` +
-      `<div>${failure ? `<span class="bad">error: ${failure}</span>` : describe(read)}</div>` +
-      `<div style="margin-top:6px">${agreement}</div>` +
-      `<div style="margin-top:4px;color:#94a3b8">crop ${crop.width}x${crop.height} — ` +
-      `read ${ms.toFixed(0)}ms — sharpness ${focus.normalised.toFixed(3)} (lap ${focus.laplacian.toFixed(0)}) — ` +
-      `digit height is the box height, ~${box.height.toFixed(0)}px in the still</div>`;
-    const img = document.createElement("img");
-    img.src = crop.toDataURL("image/png");
-    card.append(img);
+        : `<span class="bad">live said ${live.reading}, reader said ${authoritative?.reading ?? "declined"}</span>`;
+    resultsEl.insertAdjacentHTML(
+      "afterbegin", `<div class="result"><h3>live vs reader</h3><div>${agreement}</div></div>`,
+    );
   } catch (err) {
     log(`capture failed: ${String(err)}`);
-    card.innerHTML = `<h3>full reader on the box crop</h3><div class="bad">${String(err)}</div>`;
+    resultsEl.insertAdjacentHTML(
+      "beforeend", `<div class="result bad">capture failed: ${String(err)}</div>`,
+    );
   } finally {
     paused = false;
     captureBtn.disabled = false;
@@ -453,11 +697,14 @@ sizeEl.oninput = () => {
  */
 let pumping = false;
 
-async function begin(): Promise<void> {
+async function begin(deviceId?: string): Promise<void> {
   retryBtn.disabled = true;
+  stabiliser.reset();
+  timings.length = 0;
+  raw.length = 0;
   statsEl.innerHTML = `<span class="stat">starting camera…</span>`;
   try {
-    await startCamera();
+    await startCamera(deviceId);
     retryBtn.hidden = true;
     captureBtn.disabled = false;
     if (!pumping) { pumping = true; pump(); }

@@ -35,6 +35,10 @@
       button:disabled { opacity: 0.45; }
       button.primary { background: #1d4ed8; border-color: #1d4ed8; }
       label { display: flex; gap: 8px; align-items: center; }
+      select {
+        font: inherit; padding: 7px 8px; border-radius: 6px; flex: 1; min-width: 0;
+        border: 1px solid #2a3c5f; background: #16233c; color: #e8eef9;
+      }
       input[type=range] { flex: 1; min-width: 120px; }
       #results { display: grid; gap: 10px; }
       .result { border: 1px solid #1e2b45; border-radius: 8px; padding: 8px; background: #0e1932; }
@@ -60,6 +64,20 @@
       <div class="row" style="margin-top:10px">
         <label style="flex:1 1 180px">box <input id="boxsize" type="range" min="8" max="45" step="1" /> <span id="boxsizev">—</span></label>
         <label style="flex:1 1 180px">zoom <input id="zoom" type="range" disabled /> <span id="zoomv">—</span></label>
+      </div>
+      <!--
+        A phone with several rear lenses does not present them as one camera,
+        and facingMode: "environment" does not promise the main one. Pinning a
+        device is the only way to tell which lens the numbers above describe.
+      -->
+      <div class="row" style="margin-top:10px">
+        <label style="flex:1 1 220px">camera <select id="camera" disabled></select></label>
+        <label style="flex:1 1 160px">capture
+          <select id="stillsrc">
+            <option value="both" selected>still + preview</option>
+            <option value="preview">preview only</option>
+          </select>
+        </label>
       </div>
     </div>
     <div class="panel" id="results"></div>
