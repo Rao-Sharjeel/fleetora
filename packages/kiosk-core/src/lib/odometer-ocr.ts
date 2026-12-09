@@ -385,6 +385,27 @@ function assertCharsetMatches(charsetSize: number): void {
  * means 5, and unit text like "km" inside the crop drops out instead of being
  * forced into a number.
  */
+/**
+ * Exported for live reading — a recogniser pass on every preview frame, which
+ * has to run in a Worker and cannot use the escalating, 12-second pipeline
+ * below.
+ *
+ * Only the CTC decode and the shapes it depends on are shared, and
+ * deliberately so: the decode is where a live readout and the authoritative
+ * read would drift apart if they were written twice, and drift there means the
+ * number an operator watches on screen is not the number that gets logged. The
+ * resize and tensor normalisation are left to the caller, since a Worker must
+ * build them on an OffscreenCanvas.
+ */
+export { decode as decodeDigits };
+export const RECOGNISER_INPUT_HEIGHT = INPUT_HEIGHT;
+export const RECOGNISER_MIN_WIDTH = MIN_INPUT_WIDTH;
+export const RECOGNISER_MAX_WIDTH = MAX_INPUT_WIDTH;
+export const RECOGNISER_MIN_DIGITS = MIN_DIGITS;
+export const RECOGNISER_MAX_DIGITS = MAX_DIGITS;
+export const RECOGNISER_CONFIRM_BELOW = DIGIT_CONFIRM_BELOW;
+export { assertCharsetMatches };
+
 function decode(probs: Float32Array, timesteps: number, charsetSize: number): DigitReading[] {
   const digits: DigitReading[] = [];
   let previous = -1;

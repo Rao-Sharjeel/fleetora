@@ -24,6 +24,12 @@ import * as ort from "onnxruntime-web/wasm";
 import wasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.wasm?url";
 import { readOdometerOnDevice } from "../../packages/kiosk-core/src/lib/odometer-ocr";
 import { detectTextBoxes, mergeBoxes, type TextBox } from "../../packages/kiosk-core/src/lib/text-detect";
+import {
+  decodeDigits, assertCharsetMatches,
+  RECOGNISER_INPUT_HEIGHT, RECOGNISER_MIN_WIDTH, RECOGNISER_MAX_WIDTH,
+  RECOGNISER_MIN_DIGITS, RECOGNISER_MAX_DIGITS,
+} from "../../packages/kiosk-core/src/lib/odometer-ocr";
+import { Stabiliser } from "../../apps/kiosk/src/lab/stabilise";
 import { CAPTURE_WIDTHS, distanceForDigitPx, digitPxAtDistance, mmToInches } from "./geometry";
 
 const params = new URLSearchParams(location.search);
@@ -233,6 +239,12 @@ async function main(): Promise<void> {
   }
 
   const usable = files.filter((f) => boxes[f]);
+
+  if (params.has("live")) {
+    await live(usable, boxes);
+    await fetch("/__done", { method: "POST", body: "done" });
+    return;
+  }
 
   if (params.has("realtime")) {
     await realtime(usable, boxes);
@@ -482,6 +494,172 @@ async function realtime(usable: string[], boxes: Record<string, Region>): Promis
     for (const d of details) await log(`      ${d}`);
    }
    await log("");
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// How small must the guide box be before the live readout works?
+//
+// "Make the box small" is not by itself a specification, and the sweep above
+// shows why it matters so much: what the recogniser can read is set by how
+// much of its input the digits occupy, and its input is a fixed 48 rows tall
+// with the width floored at 320. A 5:1 box crop of any size becomes 320x48. So
+// a box twice as wide as the digits halves their height in the tensor, and a
+// box ten times as wide leaves them 5px tall and unreadable — however many
+// megapixels the sensor has.
+//
+// This sweeps the box width as a fraction of the preview, at a standoff a
+// steering wheel actually forces, and runs the same single pass the live
+// worker runs — the shared decode, the same resize and normalisation. Each
+// measurement feeds ten jittered frames through the real Stabiliser, because a
+// handheld preview never shows the same image twice and a number that is right
+// on one frame and wrong on the next is worse than no number.
+// ---------------------------------------------------------------------------
+
+/** Matches apps/kiosk/src/lab/main.ts. Six digits are about 5x wider than tall. */
+const LAB_BOX_ASPECT = 5;
+
+/** Frames per measurement, jittered. Enough for the stabiliser's 3-frame floor
+ *  to mean something without making the sweep take all afternoon. */
+const JITTER_FRAMES = 10;
+
+/** A single live pass: exactly what read-worker.ts does. */
+async function livePass(
+  rec: ort.InferenceSession, crop: HTMLCanvasElement,
+): Promise<{ reading: string; confidence: number }> {
+  const width = Math.min(
+    RECOGNISER_MAX_WIDTH,
+    Math.max(RECOGNISER_MIN_WIDTH, Math.round((crop.width * RECOGNISER_INPUT_HEIGHT) / crop.height)),
+  );
+  const scratch = canvasOf(width, RECOGNISER_INPUT_HEIGHT);
+  ctxOf(scratch).drawImage(crop, 0, 0, width, RECOGNISER_INPUT_HEIGHT);
+  const { data } = ctxOf(scratch).getImageData(0, 0, width, RECOGNISER_INPUT_HEIGHT);
+  const plane = width * RECOGNISER_INPUT_HEIGHT;
+  const tensor = new Float32Array(3 * plane);
+  for (let i = 0; i < plane; i++) {
+    const p = i * 4;
+    tensor[i] = (data[p] / 255 - 0.5) / 0.5;
+    tensor[plane + i] = (data[p + 1] / 255 - 0.5) / 0.5;
+    tensor[2 * plane + i] = (data[p + 2] / 255 - 0.5) / 0.5;
+  }
+  const input = new ort.Tensor("float32", tensor, [1, 3, RECOGNISER_INPUT_HEIGHT, width]);
+  const output = (await rec.run({ [rec.inputNames[0]]: input }))[rec.outputNames[0]];
+  const [, timesteps, charsetSize] = output.dims as number[];
+  assertCharsetMatches(charsetSize);
+  const digits = decodeDigits(output.data as Float32Array, timesteps, charsetSize);
+  const reading = digits.map((d) => d.digit).join("");
+  // Same plausibility gate as read-worker.ts, leading-zero guard included, so
+  // this sweep measures what the page actually shows.
+  if (
+    digits.length < RECOGNISER_MIN_DIGITS ||
+    digits.length > RECOGNISER_MAX_DIGITS ||
+    reading[0] === "0"
+  ) {
+    return { reading: "", confidence: 0 };
+  }
+  return {
+    reading,
+    confidence: digits.reduce((a, d) => a + d.confidence, 0) / digits.length,
+  };
+}
+
+/** The preview a phone would show at this standoff, digits centred. */
+function buildPreview(
+  sample: HTMLCanvasElement, region: Region, digitPx: number, frameW: number,
+): HTMLCanvasElement {
+  const scale = digitPx / region.height;
+  const c = canvasOf(frameW, (frameW * 9) / 16);
+  const ctx = ctxOf(c);
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, c.width, c.height);
+  const cx = (region.x + region.width / 2) * scale;
+  const cy = (region.y + region.height / 2) * scale;
+  ctx.drawImage(sample, c.width / 2 - cx, c.height / 2 - cy, sample.width * scale, sample.height * scale);
+  return c;
+}
+
+/** The centred guide box, with a hand's worth of jitter applied. */
+function jitteredBoxCrop(
+  preview: HTMLCanvasElement, widthFraction: number, jitter: number,
+): HTMLCanvasElement {
+  const w = preview.width * widthFraction;
+  const h = Math.min(preview.height * 0.6, w / LAB_BOX_ASPECT);
+  // Sub-pixel drift plus a brightness wobble: a handheld phone resamples the
+  // scene differently every frame and the exposure hunts. Without this every
+  // "frame" is byte-identical and the stabiliser is being handed a certainty
+  // it would never have in a hand.
+  const dx = (Math.random() - 0.5) * jitter * w;
+  const dy = (Math.random() - 0.5) * jitter * h;
+  const x = Math.max(0, Math.min(preview.width - w, (preview.width - w) / 2 + dx));
+  const y = Math.max(0, Math.min(preview.height - h, (preview.height - h) / 2 + dy));
+  const c = canvasOf(w, h);
+  const ctx = ctxOf(c);
+  ctx.filter = `brightness(${(0.94 + Math.random() * 0.12).toFixed(3)})`;
+  ctx.drawImage(preview, x, y, w, h, 0, 0, c.width, c.height);
+  return c;
+}
+
+async function live(usable: string[], boxes: Record<string, Region>): Promise<void> {
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.wasmPaths = { wasm: wasmUrl };
+  const rec = await ort.InferenceSession.create("/ocr/ppocr-rec.onnx", {
+    executionProviders: ["wasm"], graphOptimizationLevel: "all",
+  });
+
+  await log("Live single-pass read inside a centred guide box, on a 1920-wide preview.");
+  await log(`${JITTER_FRAMES} jittered frames per cell, through the real Stabiliser.`);
+  await log("");
+
+  for (const previewDigit of [30, 20]) {
+    const inches = mmToInches(distanceForDigitPx(previewDigit, 1920));
+    await log(`--- digits ${previewDigit}px in the preview (~${inches.toFixed(0)}" standoff) ---`);
+    await log(`${"box width".padEnd(22)}${"digits fill".padStart(12)}  settled  correct  WRONG  none`);
+
+    for (const fraction of [0.08, 0.10, 0.14, 0.20, 0.28, 0.45]) {
+      let settled = 0, correct = 0, wrong = 0, none = 0, n = 0;
+      const wrongExamples: string[] = [];
+
+      for (const name of usable) {
+        const region = boxes[name];
+        if (previewDigit > region.height) continue;
+        n++;
+        const truth = String(truthOf(name)!);
+        const sample = await loadSample(name);
+        const preview = buildPreview(sample, region, previewDigit, 1920);
+
+        const stabiliser = new Stabiliser();
+        let now = Date.now();
+        for (let f = 0; f < JITTER_FRAMES; f++) {
+          const crop = jitteredBoxCrop(preview, fraction, 0.04);
+          const pass = await livePass(rec, crop);
+          // Advance a notional clock rather than sleeping: the stabiliser's
+          // window is in milliseconds and the frames would otherwise all land
+          // on the same instant.
+          now += 150;
+          stabiliser.push(pass.reading, pass.confidence, now);
+        }
+        const value = stabiliser.value();
+        if (!value) { none++; continue; }
+        settled++;
+        if (value.reading === truth) correct++;
+        else { wrong++; wrongExamples.push(`${name.slice(0, 20)} -> ${value.reading} (truth ${truth})`); }
+      }
+
+      if (!n) continue;
+      // How much of the recogniser's own input the digits end up occupying —
+      // the quantity that actually decides this.
+      const boxW = 1920 * fraction;
+      const digitRunW = previewDigit * 0.62 * 6;
+      const fill = digitRunW / boxW;
+      await log(
+        `${(`${(fraction * 100).toFixed(0)}% (${boxW.toFixed(0)}px)`).padEnd(22)}` +
+        `${`${(fill * 100).toFixed(0)}%`.padStart(12)}  ` +
+        `${String(settled).padStart(7)}  ${String(correct).padStart(7)}  ${String(wrong).padStart(5)}  ${String(none).padStart(4)}  (n=${n})`,
+      );
+      for (const w of wrongExamples) await log(`      ${w}`);
+    }
+    await log("");
   }
 }
 

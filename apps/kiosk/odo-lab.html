@@ -21,7 +21,7 @@
         font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
         -webkit-text-size-adjust: 100%;
       }
-      #stage { position: relative; width: 100%; background: #000; }
+      #stage { position: relative; width: 100%; background: #000; line-height: 0; }
       #stage video { display: block; width: 100%; height: auto; }
       #overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
       .panel { padding: 10px 12px; border-top: 1px solid #1e2b45; }
@@ -54,9 +54,12 @@
     <div class="panel">
       <div class="row">
         <button id="capture" class="primary" disabled>Capture &amp; read</button>
-        <button id="pause">Pause detect</button>
+        <button id="pause">Pause</button>
         <button id="retry" hidden>Retry camera</button>
-        <label style="flex:1">zoom <input id="zoom" type="range" disabled /> <span id="zoomv">—</span></label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label style="flex:1 1 180px">box <input id="boxsize" type="range" min="8" max="45" step="1" /> <span id="boxsizev">—</span></label>
+        <label style="flex:1 1 180px">zoom <input id="zoom" type="range" disabled /> <span id="zoomv">—</span></label>
       </div>
     </div>
     <div class="panel" id="results"></div>

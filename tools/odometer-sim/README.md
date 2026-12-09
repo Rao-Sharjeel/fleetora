@@ -52,6 +52,42 @@ map the box to the full-resolution still, crop tight, read. Locks hold at 12",
 detection costs ~250ms a frame on a laptop, and it produced 1 wrong read in 46
 against the boxed path's 8 in 90.
 
+## How small the box has to be (`--live`)
+
+`--live` sweeps the guide box width against a single recogniser pass — the one
+`apps/kiosk/src/lab/read-worker.ts` runs on every preview frame, sharing this
+repo's decoder so the two cannot drift — with ten jittered frames per cell fed
+through the page's real `Stabiliser`.
+
+The recogniser's input is 48 rows tall with its width floored at 320, so a 5:1
+box crop of *any* size arrives as 320x48. Nothing about the box size survives
+except how much of it the digits occupy, and that decides everything. At a 12"
+standoff on a 1920-wide preview:
+
+| box width | digits fill | settled | correct | wrong |
+|---|---|---|---|---|
+| 8% (154px) | 73% | 6 | 5 | **1** |
+| 14% (269px) | 42% | 4 | 4 | 0 |
+| 20% (384px) | 29% | 5 | 5 | 0 |
+| 45% (864px) | 13% | 0 | 0 | 0 |
+
+A cliff on either side. Too wide and the digits are a few pixels tall in the
+tensor and nothing settles. Too tight and the crop shaves a leading digit —
+316785 read 176785 — which is the expensive failure, not the cheap one. The old
+60% x 40% box sits far off the right-hand end of that table, which is the same
+finding the sweep above reached by a different route.
+
+The optimum moves with standoff: at ~18" the same sweep put 20% at 0 correct
+and 1 wrong, while 8-10% read 4-5 correctly. **A fixed box cannot be right at
+every distance.** Either the operator resizes it, or the zoom slider brings the
+digits up to the box instead.
+
+One guard came out of this. A leading zero means the pass invented a digit in
+the margin — "0389775" for 389775, "0196694" for 196694 — and both would have
+settled on screen as agreed numbers. The live reader drops them;
+`readOdometerOnDevice` does not, because a zero-padded cluster exists and the
+authoritative read must not silently discard one.
+
 ## What not to conclude
 
 - Six of the eight samples. Two could not be auto-located and are excluded, so

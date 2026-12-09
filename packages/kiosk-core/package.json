@@ -8,7 +8,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./styles.css": "./src/styles.css",
-    "./detect": "./src/lib/text-detect.ts"
+    "./detect": "./src/lib/text-detect.ts",
+    "./recognise": "./src/lib/odometer-ocr.ts"
   },
   "dependencies": {
     "@gutenye/ocr-models": "^1.4.2",
