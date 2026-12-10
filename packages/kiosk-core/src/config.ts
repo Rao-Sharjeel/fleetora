@@ -25,7 +25,14 @@ export function getKioskConfig(): KioskConfig {
   return config;
 }
 
-/** Reads a guard may attempt before being offered the "can't read it" route.
- * Three is enough to rule out a bad angle or a smudge without turning the gate
- * into a queue of people re-photographing the same cluster. */
-export const ODOMETER_ATTEMPT_LIMIT = 3;
+/**
+ * Reads a guard may attempt before being offered the "can't read it" route.
+ *
+ * Two, down from three. Three was set when a capture was the only way to get a
+ * number and each one was a fresh roll of the dice on angle and focus. The
+ * live readout changed that: by the time a guard reaches for the processing
+ * path they have already watched the live reader fail on the same cluster, so
+ * a third attempt is mostly a third identical photograph. Reporting the
+ * odometer and moving the vehicle on is the better use of the gate.
+ */
+export const ODOMETER_ATTEMPT_LIMIT = 2;

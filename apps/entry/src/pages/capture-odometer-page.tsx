@@ -80,6 +80,32 @@ export function CaptureOdometerPage() {
         durationMs: Math.round(performance.now() - startedAt),
       });
     };
+    /**
+     * The live route: the number was read while the guard aimed, and they
+     * pressed it rather than asking for a photograph to be processed.
+     *
+     * Taken as the reading rather than re-derived. The processing path waits
+     * for autofocus, takes a still and a burst, then runs crop variants until
+     * they agree — seconds, at a barrier — and it would be reading the same
+     * cluster the live reader just read with the same model and the same
+     * decode. Spending that to confirm a number the guard is looking at is
+     * the cost the live reader exists to remove.
+     *
+     * Filed as `unsure` and shown for confirmation all the same. One pass with
+     * no agreement across crop variants is weaker evidence than the
+     * processing path, and the next screen already exists to have a person who
+     * can see the real cluster check the digits. `on_device` is the honest
+     * reader to record: this is the same recogniser, run on the guide box.
+     */
+    if (info?.requested === "live" && info.liveReading) {
+      const live = info.liveReading.reading;
+      onDeviceConfidence = info.liveReading.confidence;
+      fileRead("unsure", live);
+      setOdometerCapture(dataUrl, live, false, []);
+      setStep("READING_EXTRACTED");
+      return;
+    }
+
     try {
       // On-device first: it finds and reads the digits anywhere on the
       // cluster, and needs no round trip. The server stays as the fallback for

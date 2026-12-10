@@ -99,6 +99,10 @@ export function useLiveOdometer(
    * through on a timer rather than per frame.
    */
   const shownRef = useRef<{ display: string; at: number }>({ display: "", at: 0 });
+  /** The last state pushed, and the worker's own readiness, kept apart so a
+   *  layout problem can be reported without losing what the worker said. */
+  const stateRef = useRef("");
+  const readyRef = useRef("starting");
   const boxRectRef = useRef(boxRect);
   boxRectRef.current = boxRect;
 
@@ -162,9 +166,12 @@ export function useLiveOdometer(
     worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       if (event.data.kind === "status") {
         const status = event.data;
-        setState(
-          status.state === "ready" ? `ready in ${((status.ms ?? 0) / 1000).toFixed(1)}s` : status.state,
-        );
+        readyRef.current =
+          status.state === "ready" ? `ready in ${((status.ms ?? 0) / 1000).toFixed(1)}s` : status.state;
+        if (stateRef.current !== "no box") {
+          stateRef.current = readyRef.current;
+          setState(readyRef.current);
+        }
         return;
       }
       finish();
@@ -192,7 +199,26 @@ export function useLiveOdometer(
       }
       if (busyRef.current || !video?.videoWidth) return;
       const box = boxRectRef.current();
-      if (!box || box.width < 8 || box.height < 8) return;
+      if (!box || box.width < 8 || box.height < 8) {
+        // A guide box with no area reads nothing, and used to do so in
+        // silence — which is indistinguishable from a broken recogniser and
+        // sent me looking in the wrong place for an afternoon. It happens for
+        // layout reasons rather than camera ones: a collapsed flex parent, a
+        // stylesheet that did not load, a preview measured before it had a
+        // size. Saying so is the difference between a CSS bug and a hunt
+        // through the reader.
+        busyRef.current = false;
+        sentAtRef.current = 0;
+        if (stateRef.current !== "no box") {
+          stateRef.current = "no box";
+          setState("no box");
+        }
+        return;
+      }
+      if (stateRef.current === "no box") {
+        stateRef.current = "";
+        setState(readyRef.current);
+      }
 
       busyRef.current = true;
       sentAtRef.current = performance.now();

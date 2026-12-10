@@ -58,6 +58,16 @@ export interface CaptureInfo {
    * still travel, so the authoritative read remains available.
    */
   liveReading: LiveOdometerReading | null;
+  /**
+   * Which route the operator asked for.
+   *
+   * "live" means they accepted the number already on screen, and the frame
+   * travelling with it is evidence rather than something to read — the caller
+   * should take `liveReading` and not spend seconds re-reading a cluster its
+   * own screen already read. "photo" means they chose the processing path, and
+   * `liveReading` is then only context for the diagnostics.
+   */
+  requested: "live" | "photo";
 }
 
 /**
@@ -524,7 +534,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
       canvas,
       toStoredJpeg(canvas),
       diagnostics
-        ? { region: regionInFrame(canvas), diagnostics, liveReading: live.value }
+        ? { region: regionInFrame(canvas), diagnostics, liveReading: live.value, requested: "photo" }
         : undefined,
     );
   }
@@ -686,6 +696,40 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
     }
 
     commit(best.canvas, diagnostics);
+  }
+
+  /**
+   * Commits the frame on screen, without the focus wait or the burst.
+   *
+   * The live route has already got its answer, so the photograph is evidence:
+   * what it has to show is the cluster the number came from. Running
+   * captureOdometer here would spend a focus settle, a takePhoto and six burst
+   * frames — seconds at a barrier — to improve a picture nobody is going to
+   * read, and would throw away the live reading's entire advantage.
+   */
+  function commitLive() {
+    const video = videoRef.current;
+    if (!video?.videoWidth || capturing) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext("2d")?.drawImage(video, 0, 0);
+    stillCoverageRef.current = null;
+    const guide = guideRect();
+    stopStream();
+    onCapture(canvas, toStoredJpeg(canvas), {
+      region: guide,
+      diagnostics: {
+        source: "burst",
+        focusScore: focusMetrics(regionForScoring(canvas)).normalised,
+        focusSettled: true,
+        focusWaitMs: 0,
+        candidates: [{ source: "burst", width: canvas.width, height: canvas.height, score: 0 }],
+        stillAlignment: null,
+      },
+      liveReading: live.value,
+      requested: "live",
+    });
   }
 
   async function capture() {
@@ -995,13 +1039,56 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
           </div>
         )}
       </div>
-      <button
-        type="button"
-        onClick={capture}
-        aria-label="Capture"
-        disabled={capturing || blurred !== null}
-        className="mx-auto h-16 w-16 shrink-0 rounded-full border-4 border-kiosk-border bg-white active:scale-95 disabled:opacity-60"
-      />
+      {variant === "odometer" ? (
+        /**
+         * The live reading first, and processing as the way out of it.
+         *
+         * The order is the point. Reading the digits live costs one recogniser
+         * pass on the guide-box crop and answers in tens of milliseconds,
+         * while the processing path waits for autofocus, takes a burst and a
+         * still, and runs crop variants until they agree — seconds, at a
+         * barrier, with a vehicle behind. So the live number is offered as the
+         * answer whenever it has settled, and the heavier path is a button
+         * rather than the only route.
+         *
+         * Both buttons stay available either way. A guard who does not believe
+         * the live number must not have to clear it before taking a
+         * photograph, and a guard whose phone cannot settle on one needs the
+         * photograph to be the obvious thing to press.
+         */
+        <div className="mx-auto flex w-full shrink-0 flex-col items-center gap-2 px-4">
+          {live.value && (
+            <button
+              type="button"
+              onClick={commitLive}
+              disabled={capturing || blurred !== null}
+              className="w-full rounded-xl bg-kiosk-accent px-5 py-3.5 text-base font-semibold text-white active:scale-95 disabled:opacity-60"
+            >
+              Use {live.value.display}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={capture}
+            disabled={capturing || blurred !== null}
+            className={
+              live.value
+                ? "text-xs font-medium text-kiosk-muted underline underline-offset-4 disabled:opacity-60"
+                : "w-full rounded-xl border border-kiosk-border bg-kiosk-panel px-5 py-3.5 text-base font-semibold text-kiosk-text active:scale-95 disabled:opacity-60"
+            }
+          >
+            {capturing ? "Processing…" : live.value ? "Read it from a photo instead" : "Read it from a photo"}
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={capture}
+          aria-label="Capture"
+          disabled={capturing || blurred !== null}
+          className="mx-auto h-16 w-16 shrink-0 rounded-full border-4 border-kiosk-border bg-white active:scale-95 disabled:opacity-60"
+        />
+      )}
     </div>
   );
 }
