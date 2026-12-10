@@ -23,8 +23,8 @@ import {
   decodeDigits, assertCharsetMatches, splitDecimal, formatReading,
   RECOGNISER_INPUT_HEIGHT, RECOGNISER_MIN_WIDTH, RECOGNISER_MAX_WIDTH,
   RECOGNISER_MIN_DIGITS, RECOGNISER_MAX_DIGITS,
-} from "@fleetora/kiosk-core/recognise";
-import type { DigitReading } from "@fleetora/kiosk-core/recognise";
+} from "./odometer-ocr";
+import type { DigitReading } from "./odometer-ocr";
 
 export interface ReadRequest {
   bitmap: ImageBitmap;

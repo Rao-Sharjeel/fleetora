@@ -31,8 +31,8 @@ import {
   measureStillAlignment, mapPreviewRectByCoverage,
   type OnDeviceOdometerReading, type StillAlignment,
 } from "@fleetora/kiosk-core";
-import { Stabiliser } from "./stabilise";
-import type { ReadRequest, ReadResponse, WorkerMessage } from "./read-worker";
+import { Stabiliser, createLiveOdometerWorker } from "@fleetora/kiosk-core";
+import type { ReadRequest, ReadResponse, WorkerMessage } from "@fleetora/kiosk-core";
 
 /**
  * The box's shape. Six digits sit in a run about five times wider than tall,
@@ -250,7 +250,9 @@ async function startCamera(deviceId?: string): Promise<void> {
 
 // --- live reading ----------------------------------------------------------
 
-const worker = new Worker(new URL("./read-worker.ts", import.meta.url), { type: "module" });
+// The gate's worker, not a copy of it: this page exists to measure what the
+// gate runs, and a second implementation would measure something else.
+const worker = createLiveOdometerWorker();
 const stabiliser = new Stabiliser();
 
 let busy = false;

@@ -31,6 +31,12 @@ export {
 } from "./lib/frame-capture";
 export type { StillAlignment } from "./lib/frame-capture";
 export { readOdometerOnDevice, preloadOdometerModel } from "./lib/odometer-ocr";
+export { Stabiliser } from "./lib/odometer-stabiliser";
+export type { Stable } from "./lib/odometer-stabiliser";
+export { createLiveOdometerWorker } from "./lib/live-odometer-client";
+export type { ReadRequest, ReadResponse, WorkerMessage } from "./lib/live-odometer-worker";
+export { useLiveOdometer } from "./hooks/use-live-odometer";
+export type { LiveOdometer, LiveOdometerReading } from "./hooks/use-live-odometer";
 // Exported for the odometer lab (apps/kiosk/odo-lab.html), which needs to
 // report what a given phone's camera can actually do — zoom range above all,
 // since hardware zoom is the operator-side answer to a steering-wheel standoff.

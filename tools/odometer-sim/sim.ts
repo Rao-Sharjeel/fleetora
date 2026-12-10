@@ -29,7 +29,7 @@ import {
   RECOGNISER_INPUT_HEIGHT, RECOGNISER_MIN_WIDTH, RECOGNISER_MAX_WIDTH,
   RECOGNISER_MIN_DIGITS, RECOGNISER_MAX_DIGITS,
 } from "../../packages/kiosk-core/src/lib/odometer-ocr";
-import { Stabiliser } from "../../apps/kiosk/src/lab/stabilise";
+import { Stabiliser } from "../../packages/kiosk-core/src/lib/odometer-stabiliser";
 import { CAPTURE_WIDTHS, distanceForDigitPx, digitPxAtDistance, mmToInches } from "./geometry";
 
 const params = new URLSearchParams(location.search);

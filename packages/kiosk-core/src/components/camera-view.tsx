@@ -15,6 +15,7 @@ import {
   type StillAlignment,
 } from "../lib/frame-capture";
 import { CameraDiagnostics } from "./camera-diagnostics";
+import { useLiveOdometer, type LiveOdometerReading } from "../hooks/use-live-odometer";
 import {
   focusAt,
   readCapabilities,
@@ -45,6 +46,18 @@ export interface CaptureInfo {
    */
   region: LockedRegion | null;
   diagnostics: CaptureDiagnostics;
+  /**
+   * What the live readout had settled on at the moment of capture, if
+   * anything, with the operator's decimal point applied.
+   *
+   * Offered rather than imposed: this is one recogniser pass per frame with no
+   * crop variants and no agreement across them, so it is weaker than the read
+   * the capture screen's caller performs. A caller that wants the live value
+   * as its primary answer can take it and skip its own read; one that ignores
+   * this field behaves exactly as before. Either way the frame and the region
+   * still travel, so the authoritative read remains available.
+   */
+  liveReading: LiveOdometerReading | null;
 }
 
 /**
@@ -430,6 +443,16 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
     [regionInFrame],
   );
 
+  /**
+   * The live readout, on the odometer screen only.
+   *
+   * Reading every frame costs an 11 MB model download and a recogniser pass
+   * per frame, so the QR and photo variants must not pay for one. It reads the
+   * guide box the guard can see — the same rectangle the capture crops to — so
+   * the live number and the recorded one are answers about the same pixels.
+   */
+  const live = useLiveOdometer(videoRef, guideRect, variant === "odometer" && !error);
+
   function stopStream() {
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
@@ -500,7 +523,9 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
     onCapture(
       canvas,
       toStoredJpeg(canvas),
-      diagnostics ? { region: regionInFrame(canvas), diagnostics } : undefined,
+      diagnostics
+        ? { region: regionInFrame(canvas), diagnostics, liveReading: live.value }
+        : undefined,
     );
   }
 
@@ -747,10 +772,85 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
         )}
 
         {variant === "odometer" && (
-          <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
-            <span className="rounded-full bg-black/70 px-3 py-1 text-xs text-white">
-              Fit the odometer digits inside the box
-            </span>
+          // The live number, above the box it was read from.
+          //
+          // Green only once several frames agree. A single pass disagrees with
+          // itself constantly on a handheld preview, and showing each frame's
+          // answer raw is both unreadable and misleading — an operator who
+          // glances at the wrong moment has no way to know. So "settling"
+          // appears in amber first, which is a different and much better
+          // understood state than a row of dashes claiming nothing is read.
+          <div className="pointer-events-none absolute inset-x-0 top-3 flex flex-col items-center gap-1.5">
+            {live.value ? (
+              <>
+                <span className="rounded-xl bg-emerald-950/85 px-4 py-1.5 text-3xl font-bold tabular-nums tracking-wider text-emerald-300">
+                  {live.value.display}
+                </span>
+                <span className="rounded-full bg-black/70 px-3 py-0.5 text-[0.7rem] text-white">
+                  {live.value.agree}/{live.value.of} frames agree · {(live.value.confidence * 100).toFixed(0)}%
+                  {live.value.movedByHand ? " · point moved by hand" : ""}
+                </span>
+              </>
+            ) : live.settling ? (
+              <>
+                <span className="rounded-xl bg-black/70 px-4 py-1.5 text-3xl font-bold tabular-nums tracking-wider text-amber-300/80">
+                  {live.settling.display}
+                </span>
+                <span className="rounded-full bg-black/70 px-3 py-0.5 text-[0.7rem] text-white">
+                  settling — {live.settling.agree} of {live.settling.needed} frames
+                </span>
+              </>
+            ) : (
+              <span className="rounded-full bg-black/70 px-3 py-1 text-xs text-white">
+                {live.state === "failed"
+                  ? "Live reading unavailable — capture still works"
+                  : live.state === "loading" || live.state === "starting"
+                    ? "Starting the reader…"
+                    : "Fit the odometer digits inside the box"}
+              </span>
+            )}
+          </div>
+        )}
+
+        {variant === "odometer" && live.value && (
+          // The point, and a way out of a wrong number.
+          //
+          // Which drum the point sits before is the one part of a reading that
+          // pixels cannot settle — a cluster puts the tenths on a separate
+          // drum, often behind its own window — and 3420.93 against 342093 is
+          // the same digits a hundredfold apart. Reset is here because the
+          // stabiliser makes a settled value deliberately hard to displace,
+          // which is what stops it strobing and also means a wrong read sits
+          // there while the operator waits for it to correct itself.
+          <div className="absolute inset-x-3 bottom-24 flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => live.movePoint(1)}
+              className="rounded-lg bg-black/70 px-3 py-2 text-xs font-semibold text-white backdrop-blur active:scale-95"
+            >
+              ◀ point
+            </button>
+            <button
+              type="button"
+              onClick={() => live.movePoint(-1)}
+              className="rounded-lg bg-black/70 px-3 py-2 text-xs font-semibold text-white backdrop-blur active:scale-95"
+            >
+              point ▶
+            </button>
+            <button
+              type="button"
+              onClick={live.clearPoint}
+              className="rounded-lg bg-black/70 px-3 py-2 text-xs font-semibold text-white backdrop-blur active:scale-95"
+            >
+              no point
+            </button>
+            <button
+              type="button"
+              onClick={live.reset}
+              className="rounded-lg bg-black/70 px-3 py-2 text-xs font-semibold text-white backdrop-blur active:scale-95"
+            >
+              Reset
+            </button>
           </div>
         )}
 
