@@ -457,3 +457,195 @@ export function regionZoomTransform(
 
   return { transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: "0 0" };
 }
+
+/**
+ * How much of a still the preview's field of view actually covers, measured
+ * rather than assumed.
+ *
+ * `mapPreviewRectToFrame` above assumes the preview's whole field of view is
+ * present in the still and centred, and derives the scale from the two frames'
+ * dimensions. That is right for a 16:9 preview cropped from one sensor's 4:3
+ * output, which is the common case and the case it was written for. It is
+ * wrong whenever the still comes from a *different lens* than the preview —
+ * and on a phone with several rear cameras that is not exotic. Chrome exposes
+ * each physical lens as its own device and, on some builds, a logical
+ * multi-camera that switches between them on its own; `facingMode:
+ * "environment"` picks whichever it prefers, and `takePhoto()` is not obliged
+ * to answer from the same one the preview is running on.
+ *
+ * When it does not, nothing about the two frames' pixel dimensions reveals it.
+ * An ultra-wide still and a main-lens still of the same scene are both 4032
+ * wide; what differs is how much world is inside them. The guide box is placed
+ * as a fraction of the frame, so mapping it by dimensions lands it on a
+ * different part of the dashboard — and a crop of the wrong part of the
+ * dashboard is indistinguishable, downstream, from a reader that failed. This
+ * was reported from a gate phone as exactly that: the preview and the still
+ * "look like different cameras".
+ *
+ * So measure it. Both frames show the same scene a moment apart, so the
+ * coverage can be recovered by trying candidate fractions of the still and
+ * keeping whichever one correlates best with the preview. Thumbnail
+ * resolution is plenty — this is recovering one number, not registering an
+ * image — which keeps the whole search cheaper than a single focus sample.
+ *
+ * Returns null when there is nothing to measure against: a blank or
+ * featureless preview has no structure to correlate, and a confident answer
+ * from one would be noise dressed as a measurement.
+ */
+
+/** Thumbnail width the correlation runs at. */
+const ALIGN_THUMB_WIDTH = 64;
+
+/** Coverage fractions tried, coarse then refined around the winner. */
+const ALIGN_COARSE_STEP = 0.05;
+const ALIGN_MIN_COVERAGE = 0.3;
+
+/**
+ * Below this correlation the still is not trusted at all.
+ *
+ * Not a tuning knob so much as a floor on "these two pictures are of the same
+ * thing". Same lens, a tenth of a second apart, lands well above it even
+ * handheld; the cases that fall below are a still that came back black, one
+ * taken while the phone was being moved, and a scene with no structure to
+ * match. All three are reasons to prefer the preview burst, which is the
+ * frame guaranteed to be of the live scene.
+ */
+export const STILL_ALIGNMENT_FLOOR = 0.45;
+
+/** Below this luminance variance the preview has no structure to match. */
+const ALIGN_MIN_VARIANCE = 25;
+
+export interface StillAlignment {
+  /** Fraction of the still's width the preview's field of view spans. */
+  coverage: number;
+  /** Normalised correlation at that coverage, -1 to 1. */
+  correlation: number;
+  /** What the dimensions alone would have predicted. */
+  expectedCoverage: number;
+  /** Whether the measurement agrees with that prediction. */
+  asExpected: boolean;
+  /** Whether the still can be trusted to be the scene the preview showed. */
+  trustworthy: boolean;
+}
+
+/** Zero-mean, unit-variance luminance thumbnail, or null if featureless. */
+function alignThumb(
+  source: HTMLCanvasElement | HTMLVideoElement,
+  sx: number, sy: number, sw: number, sh: number,
+  width: number, height: number,
+): Float32Array | null {
+  const scratch = document.createElement("canvas");
+  scratch.width = width;
+  scratch.height = height;
+  const ctx = scratch.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, width, height);
+  const { data } = ctx.getImageData(0, 0, width, height);
+
+  const out = new Float32Array(width * height);
+  let sum = 0;
+  for (let i = 0; i < out.length; i++) {
+    const p = i * 4;
+    const v = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    out[i] = v;
+    sum += v;
+  }
+  const mean = sum / out.length;
+  let variance = 0;
+  for (let i = 0; i < out.length; i++) {
+    out[i] -= mean;
+    variance += out[i] * out[i];
+  }
+  variance /= out.length;
+  if (variance < ALIGN_MIN_VARIANCE) return null;
+  const sd = Math.sqrt(variance);
+  for (let i = 0; i < out.length; i++) out[i] /= sd;
+  return out;
+}
+
+function correlate(a: Float32Array, b: Float32Array): number {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += a[i] * b[i];
+  return sum / a.length;
+}
+
+export function measureStillAlignment(
+  preview: HTMLCanvasElement | HTMLVideoElement,
+  still: HTMLCanvasElement,
+): StillAlignment | null {
+  const pw = "videoWidth" in preview ? preview.videoWidth : preview.width;
+  const ph = "videoHeight" in preview ? preview.videoHeight : preview.height;
+  if (!pw || !ph || !still.width || !still.height) return null;
+
+  const tw = ALIGN_THUMB_WIDTH;
+  const th = Math.max(8, Math.round((ph / pw) * tw));
+  const previewThumb = alignThumb(preview, 0, 0, pw, ph, tw, th);
+  if (!previewThumb) return null;
+
+  // What the old dimension-only assumption would say: the preview's field of
+  // view scaled until it fits inside the still, centred.
+  const fit = Math.min(still.width / pw, still.height / ph);
+  const expectedCoverage = (pw * fit) / still.width;
+
+  const score = (coverage: number): number => {
+    const w = still.width * coverage;
+    const h = w * (ph / pw);
+    if (w < 16 || h < 16 || h > still.height) return -1;
+    const thumb = alignThumb(
+      still, (still.width - w) / 2, (still.height - h) / 2, w, h, tw, th,
+    );
+    return thumb ? correlate(previewThumb, thumb) : -1;
+  };
+
+  // Coarse sweep, then a finer one around the winner. A single fine sweep
+  // would cost four times as much to tell us the same thing.
+  let best = { coverage: expectedCoverage, correlation: score(expectedCoverage) };
+  for (let c = ALIGN_MIN_COVERAGE; c <= 1.0001; c += ALIGN_COARSE_STEP) {
+    const correlation = score(c);
+    if (correlation > best.correlation) best = { coverage: c, correlation };
+  }
+  for (let d = -ALIGN_COARSE_STEP; d <= ALIGN_COARSE_STEP; d += ALIGN_COARSE_STEP / 4) {
+    const c = best.coverage + d;
+    if (c < ALIGN_MIN_COVERAGE || c > 1.0001) continue;
+    const correlation = score(c);
+    if (correlation > best.correlation) best = { coverage: c, correlation };
+  }
+
+  return {
+    coverage: best.coverage,
+    correlation: best.correlation,
+    expectedCoverage,
+    asExpected: Math.abs(best.coverage - expectedCoverage) <= 0.06,
+    trustworthy: best.correlation >= STILL_ALIGNMENT_FLOOR,
+  };
+}
+
+/**
+ * `mapPreviewRectToFrame` with the coverage supplied rather than assumed.
+ *
+ * With `coverage` from `measureStillAlignment`, this maps the guide box onto a
+ * still whose field of view is not the preview's — the different-lens case the
+ * dimension-only version cannot see. Passing the expected coverage reproduces
+ * that version exactly.
+ */
+export function mapPreviewRectByCoverage(
+  preview: { width: number; height: number },
+  frame: { width: number; height: number },
+  rect: { x: number; y: number; width: number; height: number },
+  coverage: number,
+): { x: number; y: number; width: number; height: number } | null {
+  if (!preview.width || !preview.height || !frame.width || !frame.height) return null;
+  const scale = (frame.width * coverage) / preview.width;
+  const offsetX = (frame.width - preview.width * scale) / 2;
+  const offsetY = (frame.height - preview.height * scale) / 2;
+  const x = Math.max(0, Math.min(rect.x * scale + offsetX, frame.width));
+  const y = Math.max(0, Math.min(rect.y * scale + offsetY, frame.height));
+  return {
+    x,
+    y,
+    width: Math.max(0, Math.min(rect.width * scale, frame.width - x)),
+    height: Math.max(0, Math.min(rect.height * scale, frame.height - y)),
+  };
+}

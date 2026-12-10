@@ -29,10 +29,33 @@ import type { DigitReading } from "@fleetora/kiosk-core/recognise";
 export interface ReadRequest {
   bitmap: ImageBitmap;
   seq: number;
+  /** A deliberate test image rather than a camera frame. Kept out of the
+   *  stabiliser, since it is not evidence about any vehicle. */
+  probe?: boolean;
+}
+
+/**
+ * What the worker is doing before it can read anything.
+ *
+ * The recogniser is an 11 MB model on top of a WASM runtime, and on a phone on
+ * gate wifi the first pass can be many seconds away — download, instantiate,
+ * then compile on first inference. Without this the page shows a live preview,
+ * a frame counter at zero and no number, which is indistinguishable from the
+ * reader being broken. It is the difference between "wait" and "this does not
+ * work", and the page was unable to say which.
+ */
+export interface StatusResponse {
+  kind: "status";
+  state: "loading" | "ready" | "failed";
+  /** How long the model took to become usable. */
+  ms?: number;
+  error?: string;
 }
 
 export interface ReadResponse {
+  kind: "read";
   seq: number;
+  probe?: boolean;
   /** The digits as read, or "" when the pass produced nothing plausible. */
   reading: string;
   /** Mean per-digit confidence. 0 when there is no reading. */
@@ -46,10 +69,18 @@ export interface ReadResponse {
   error?: string;
 }
 
+export type WorkerMessage = ReadResponse | StatusResponse;
+
 let session: Promise<ort.InferenceSession> | null = null;
+
+function post(message: WorkerMessage): void {
+  (self as unknown as Worker).postMessage(message);
+}
 
 function getSession(): Promise<ort.InferenceSession> {
   if (!session) {
+    const started = performance.now();
+    post({ kind: "status", state: "loading" });
     // Single-threaded, like the reader: multi-threaded WASM needs COOP/COEP
     // and the kiosk is not served with them. This is the ceiling on the live
     // frame rate without that header change.
@@ -58,10 +89,17 @@ function getSession(): Promise<ort.InferenceSession> {
     session = ort.InferenceSession.create("/ocr/ppocr-rec.onnx", {
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
-    }).catch((err) => {
-      session = null;
-      throw err;
-    });
+    }).then(
+      (s) => {
+        post({ kind: "status", state: "ready", ms: performance.now() - started });
+        return s;
+      },
+      (err: unknown) => {
+        session = null;
+        post({ kind: "status", state: "failed", error: String(err) });
+        throw err;
+      },
+    );
   }
   return session;
 }
@@ -70,8 +108,13 @@ function mean(digits: DigitReading[]): number {
   return digits.length ? digits.reduce((a, d) => a + d.confidence, 0) / digits.length : 0;
 }
 
+// Start fetching the model the moment the worker exists, rather than on the
+// first frame. The download and the camera permission prompt then overlap,
+// which is several seconds of the wait that nobody has to spend twice.
+void getSession().catch(() => {});
+
 self.onmessage = async (event: MessageEvent<ReadRequest>) => {
-  const { bitmap, seq } = event.data;
+  const { bitmap, seq, probe } = event.data;
   const empty = { reading: "", confidence: 0, weakest: 0, digits: 0 };
   try {
     const rec = await getSession();
@@ -127,8 +170,8 @@ self.onmessage = async (event: MessageEvent<ReadRequest>) => {
       digits.length <= RECOGNISER_MAX_DIGITS &&
       reading[0] !== "0";
 
-    (self as unknown as Worker).postMessage({
-      seq, ms,
+    post({
+      kind: "read", seq, probe, ms,
       input: { width, height: RECOGNISER_INPUT_HEIGHT },
       ...(plausible
         ? {
@@ -140,9 +183,10 @@ self.onmessage = async (event: MessageEvent<ReadRequest>) => {
         : { ...empty, digits: digits.length }),
     } satisfies ReadResponse);
   } catch (err) {
-    (self as unknown as Worker).postMessage({
-      seq, ms: 0, input: { width: 0, height: 0 }, ...empty, error: String(err),
-    } satisfies ReadResponse);
+    post({
+      kind: "read", seq, probe, ms: 0, input: { width: 0, height: 0 }, ...empty,
+      error: String(err),
+    });
   } finally {
     bitmap.close();
   }

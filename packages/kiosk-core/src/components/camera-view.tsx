@@ -7,9 +7,12 @@ import {
   focusMetrics,
   FOCUS_FLOOR,
   mapOverlayToVideoRect,
+  mapPreviewRectByCoverage,
   mapPreviewRectToFrame,
+  measureStillAlignment,
   toStoredJpeg,
   waitForFocusToSettle,
+  type StillAlignment,
 } from "../lib/frame-capture";
 import { CameraDiagnostics } from "./camera-diagnostics";
 import {
@@ -63,6 +66,9 @@ export interface CaptureDiagnostics {
   focusWaitMs: number;
   /** Every candidate's score, so the still can be compared with the burst. */
   candidates: { source: "still" | "burst"; width: number; height: number; score: number }[];
+  /** How the still's field of view compared with the preview's, when there
+   *  was a still to compare. Null when ImageCapture produced nothing. */
+  stillAlignment: StillAlignment | null;
 }
 
 interface CameraViewProps {
@@ -153,6 +159,16 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
   const healedRef = useRef(false);
   /** The pending hand-back to continuous AF from the operator's last tap. */
   const focusRef = useRef<FocusRequest | null>(null);
+  /**
+   * The measured fraction of the still that the preview's field of view spans,
+   * for the capture in flight. Null means there is no still to map, or its
+   * field of view could not be matched to the preview's.
+   *
+   * A ref rather than state because `regionInFrame` is called synchronously
+   * from within the capture that sets it, and a re-render in between would be
+   * both unnecessary and too late.
+   */
+  const stillCoverageRef = useRef<{ canvas: HTMLCanvasElement; coverage: number } | null>(null);
   /** `capturing` readable from a callback that may outlive the render it
    * started in — a tap's focus request can resolve after the shutter. */
   const capturingRef = useRef(false);
@@ -362,11 +378,24 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
       const video = videoRef.current;
       const guide = guideRect();
       if (!guide || !video?.videoWidth) return null;
-      const mapped = mapPreviewRectToFrame(
-        { width: video.videoWidth, height: video.videoHeight },
-        { width: canvas.width, height: canvas.height },
-        guide,
-      );
+      // A still whose coverage was measured is mapped through that; the
+      // preview burst shares the preview's own field of view by construction,
+      // and dimensions are the right answer for it.
+      // Identity, not dimensions: a still that happens to match the preview's
+      // width is still a still, and may still be a different field of view.
+      const measured = stillCoverageRef.current;
+      const mapped = measured?.canvas === canvas
+        ? mapPreviewRectByCoverage(
+            { width: video.videoWidth, height: video.videoHeight },
+            { width: canvas.width, height: canvas.height },
+            guide,
+            measured.coverage,
+          )
+        : mapPreviewRectToFrame(
+            { width: video.videoWidth, height: video.videoHeight },
+            { width: canvas.width, height: canvas.height },
+            guide,
+          );
       if (!mapped || mapped.width < 16 || mapped.height < 8) return null;
       return mapped;
     },
@@ -523,7 +552,37 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
       if (!canvas) return;
       candidates.push({ source, canvas, score: focusMetrics(regionForScoring(canvas)).normalised });
     };
-    if (videoTrack) consider("still", await captureStillFrame(videoTrack));
+
+    /**
+     * A still is only a candidate once its field of view has been checked
+     * against the preview's.
+     *
+     * The guide box is measured on the preview and mapped onto whatever frame
+     * wins. That mapping used to be derived from the two frames' dimensions,
+     * which silently assumes they came from the same lens — and on a phone
+     * with several rear cameras takePhoto() need not answer from the one the
+     * preview is running on. When it doesn't, the box lands on a different
+     * part of the dashboard, the focus score is taken from there, and the
+     * reader is handed a crop of the wrong thing. Nothing in the failure says
+     * so: it looks like a reader that could not read an odometer.
+     *
+     * So the coverage is measured, the box is mapped through the measurement,
+     * and a still that cannot be matched to the preview at all is dropped in
+     * favour of the burst — which is by construction a frame of the scene the
+     * operator was looking at.
+     */
+    let alignment: StillAlignment | null = null;
+    const still = videoTrack ? await captureStillFrame(videoTrack) : null;
+    if (still) {
+      alignment = measureStillAlignment(video, still);
+      stillCoverageRef.current =
+        alignment && alignment.trustworthy ? { canvas: still, coverage: alignment.coverage } : null;
+      if (!alignment || alignment.trustworthy) {
+        consider("still", still);
+      }
+    } else {
+      stillCoverageRef.current = null;
+    }
     consider("burst", await captureSharpestCrop(video, fullFrameRect));
 
     if (videoTrack && focusRequest?.ok) void restoreContinuousFocus(videoTrack);
@@ -543,6 +602,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
         height: c.canvas.height,
         score: c.score,
       })),
+      stillAlignment: alignment,
     };
 
     if (blurGate && best.score < FOCUS_FLOOR) {

@@ -28,10 +28,11 @@
  */
 import {
   readOdometerOnDevice, readCapabilities, setZoom, focusMetrics,
-  type OnDeviceOdometerReading,
+  measureStillAlignment, mapPreviewRectByCoverage,
+  type OnDeviceOdometerReading, type StillAlignment,
 } from "@fleetora/kiosk-core";
 import { Stabiliser } from "./stabilise";
-import type { ReadRequest, ReadResponse } from "./read-worker";
+import type { ReadRequest, ReadResponse, WorkerMessage } from "./read-worker";
 
 /**
  * The box's shape. Six digits sit in a run about five times wider than tall,
@@ -84,6 +85,7 @@ const zoomVal = document.getElementById("zoomv")!;
 const sizeEl = document.getElementById("boxsize") as HTMLInputElement;
 const sizeVal = document.getElementById("boxsizev")!;
 const camEl = document.getElementById("camera") as HTMLSelectElement;
+const probeBtn = document.getElementById("probe") as HTMLButtonElement;
 const stillEl = document.getElementById("stillsrc") as HTMLSelectElement;
 
 declare const __BUILD_STAMP__: string;
@@ -282,10 +284,31 @@ function finishPass(): void {
   sentAt = 0;
 }
 
-worker.onmessage = (event: MessageEvent<ReadResponse>) => {
+let workerState = "starting";
+let probeResult = "";
+
+worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
+  if (event.data.kind === "status") {
+    const status = event.data;
+    workerState =
+      status.state === "ready" ? `ready in ${(status.ms! / 1000).toFixed(1)}s` : status.state;
+    log(
+      status.state === "loading"
+        ? "loading the recogniser model…"
+        : status.state === "ready"
+          ? `recogniser ready in ${(status.ms! / 1000).toFixed(1)}s`
+          : `RECOGNISER FAILED TO LOAD: ${status.error}`,
+    );
+    return;
+  }
+
+  const pass = event.data;
+  if (pass.probe) {
+    finishProbe(pass);
+    return;
+  }
   finishPass();
   frames++;
-  const pass = event.data;
   if (pass.error) { log(`read error: ${pass.error}`); return; }
   lastPass = pass;
   timings.push(pass.ms);
@@ -311,6 +334,7 @@ worker.onmessageerror = () => {
 function pump(): void {
   requestAnimationFrame(pump);
   draw();
+  if (probing) return;
   if (busy && sentAt && performance.now() - sentAt > PASS_TIMEOUT_MS) {
     stalls++;
     log(`pass ${seq - 1} never came back after ${PASS_TIMEOUT_MS / 1000}s — restarting the loop`);
@@ -456,6 +480,7 @@ function paintStats(): void {
     ["pass", lastPass?.reading || (lastPass ? `${lastPass.digits}d` : "—")],
     ["conf", lastPass?.confidence ? lastPass.confidence.toFixed(2) : "—"],
     ["weakest", lastPass?.weakest ? lastPass.weakest.toFixed(2) : "—"],
+    ["worker", workerState],
     ["rec input", lastPass ? `${lastPass.input.width}x${lastPass.input.height}` : "—"],
     // The raw stream, newest first. "·6d" means the pass decoded six digits
     // that were then rejected as implausible, which looks nothing like a run
@@ -463,11 +488,147 @@ function paintStats(): void {
     ["raw", raw.length ? raw.join(" ") : "—"],
   ];
   if (stalls) chips.push(["stalls", String(stalls)]);
+  if (probeResult) chips.push(["self-test", probeResult]);
   chips.push(["build", typeof __BUILD_STAMP__ === "string" ? __BUILD_STAMP__ : "?"]);
   statsEl.innerHTML = chips
     .map(([k, v]) => `<span class="stat">${k} <b>${v}</b></span>`)
     .join("");
 }
+
+/**
+ * Reads a number this page drew itself, with the camera out of the loop.
+ *
+ * When no number appears there are two unrelated explanations — the
+ * recogniser path is broken on this device, or the camera path is not giving
+ * it anything readable — and from the outside they look identical. Every
+ * remedy for one is useless against the other, and a gate phone is an
+ * expensive place to guess. This settles it: the pixels are synthetic, sized
+ * and placed exactly as a well-aimed box would be, and they go through the
+ * same worker, the same model and the same decode as a live frame.
+ *
+ * A pass means the reader works and the question is the camera, the aim or the
+ * focus. A failure means the number was never going to appear whatever it was
+ * pointed at.
+ */
+const PROBE_DIGITS = "428317";
+let probing = false;
+
+function probeImage(): HTMLCanvasElement {
+  // The same shape and proportion as the guide box on a 1920 preview at the
+  // default 20%, so the probe exercises the real geometry rather than an
+  // easier one: digits filling about a third of the crop's width.
+  const c = canvasOf(384, 77);
+  const ctx = ctxOf(c);
+  ctx.fillStyle = "#101010";
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.fillStyle = "#f0f0f0";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `700 ${Math.round(c.height * 0.62)}px ui-monospace, Menlo, monospace`;
+  ctx.fillText(PROBE_DIGITS, c.width / 2, c.height / 2);
+  return c;
+}
+
+function finishProbe(pass: ReadResponse): void {
+  probing = false;
+  probeBtn.disabled = false;
+  const got = pass.reading || `nothing (${pass.digits} digits decoded)`;
+  const ok = pass.reading === PROBE_DIGITS;
+  probeResult = ok ? `pass ${pass.ms.toFixed(0)}ms` : `READ "${got}"`;
+  log(
+    pass.error
+      ? `self-test ERROR: ${pass.error}`
+      : ok
+        ? `self-test passed: read ${PROBE_DIGITS} in ${pass.ms.toFixed(0)}ms — ` +
+          `the recogniser works on this device, so a missing live number is the camera, the aim or the focus`
+        : `self-test FAILED: expected ${PROBE_DIGITS}, read ${got} — ` +
+          `the recogniser is not reading on this device, and no amount of aiming will fix that`,
+  );
+  const card = document.createElement("div");
+  card.className = "result";
+  card.innerHTML =
+    `<h3>self-test · no camera involved</h3>` +
+    `<div class="big ${ok ? "ok" : "bad"}">${got}</div>` +
+    `<div style="color:#94a3b8">expected ${PROBE_DIGITS} — ${pass.ms.toFixed(0)}ms — ` +
+    `fed to the recogniser at ${pass.input.width}x${pass.input.height}</div>`;
+  card.append(probeImage());
+  resultsEl.prepend(card);
+}
+
+/**
+ * Checks that the coverage measurement recovers an answer it is given.
+ *
+ * The measurement is what decides where the guide box lands in a still, so if
+ * it is wrong the capture is wrong in a way that still produces a confident
+ * number. Here a scene is built, a "still" is the whole of it, and a "preview"
+ * is a known fraction of its middle — so the right answer is known in advance
+ * and the check is whether it comes back.
+ *
+ * Camera-free and deterministic, but run on the device rather than in a test
+ * runner, because it is canvas rendering that it depends on and that is the
+ * part that varies between a laptop and a phone.
+ */
+const PROBE_COVERAGE = 0.6;
+
+function alignmentSelfTest(): { ok: boolean; line: string } {
+  const scene = canvasOf(1200, 900);
+  const ctx = ctxOf(scene);
+  ctx.fillStyle = "#1b1b22";
+  ctx.fillRect(0, 0, scene.width, scene.height);
+  // Structure at several scales, so the correlation has something to lock on
+  // to the way a dashboard's dials and edges do.
+  for (let i = 0; i < 90; i++) {
+    const x = (i * 137) % scene.width;
+    const y = (i * 241) % scene.height;
+    ctx.fillStyle = `hsl(${(i * 47) % 360} 55% ${28 + ((i * 13) % 50)}%)`;
+    ctx.fillRect(x, y, 20 + ((i * 7) % 90), 14 + ((i * 11) % 70));
+  }
+  ctx.fillStyle = "#f4f4f5";
+  ctx.font = "700 90px ui-monospace, Menlo, monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("428317", scene.width / 2, scene.height / 2);
+
+  const pw = scene.width * PROBE_COVERAGE;
+  const ph = pw * (9 / 16);
+  const preview = canvasOf(640, 360);
+  ctxOf(preview).drawImage(
+    scene, (scene.width - pw) / 2, (scene.height - ph) / 2, pw, ph,
+    0, 0, preview.width, preview.height,
+  );
+
+  const measured = measureStillAlignment(preview, scene);
+  if (!measured) return { ok: false, line: "alignment self-test: no measurement at all" };
+  const error = Math.abs(measured.coverage - PROBE_COVERAGE);
+  const ok = error <= 0.05 && measured.trustworthy;
+  return {
+    ok,
+    line:
+      `alignment self-test ${ok ? "passed" : "FAILED"}: ` +
+      `measured ${(measured.coverage * 100).toFixed(0)}% of a known ${PROBE_COVERAGE * 100}% ` +
+      `(match ${measured.correlation.toFixed(2)}, expected-from-sizes ${(measured.expectedCoverage * 100).toFixed(0)}%)`,
+  };
+}
+
+probeBtn.onclick = () => {
+  const align = alignmentSelfTest();
+  log(align.line);
+  resultsEl.prepend(
+    Object.assign(document.createElement("div"), {
+      className: "result",
+      innerHTML:
+        `<h3>self-test · lens alignment maths</h3>` +
+        `<div class="${align.ok ? "ok" : "bad"}">${align.line}</div>`,
+    }),
+  );
+  probing = true;
+  probeBtn.disabled = true;
+  probeResult = "running…";
+  log("self-test: reading a number this page drew, with no camera in the path");
+  void createImageBitmap(probeImage()).then(
+    (bitmap) => worker.postMessage({ bitmap, seq: -1, probe: true } satisfies ReadRequest, [bitmap]),
+    (err: unknown) => { probing = false; probeBtn.disabled = false; log(`self-test could not start: ${String(err)}`); },
+  );
+};
 
 // --- capture ---------------------------------------------------------------
 
@@ -522,6 +683,24 @@ function thumbOf(source: HTMLCanvasElement, width = 320): HTMLImageElement {
  * a 16:9 preview cropped from a 4:3 sensor; it does not hold across lenses,
  * and that is exactly the case worth seeing.
  */
+/** The alignment measurement, in words. */
+function describeAlignment(alignment: StillAlignment | null): string {
+  if (!alignment) return `<span class="warn">nothing in the preview to match against — too dark or too flat</span>`;
+  const pct = (alignment.coverage * 100).toFixed(0);
+  const expected = (alignment.expectedCoverage * 100).toFixed(0);
+  if (!alignment.trustworthy) {
+    return `<span class="bad">the still could not be matched to the preview at all ` +
+      `(best ${alignment.correlation.toFixed(2)}) — it is not a picture of what you were aiming at</span>`;
+  }
+  if (alignment.asExpected) {
+    return `<span class="ok">same field of view: the preview covers ${pct}% of the still ` +
+      `(match ${alignment.correlation.toFixed(2)}), which is what the frame sizes predict</span>`;
+  }
+  return `<span class="warn">DIFFERENT LENS: the preview covers ${pct}% of the still, ` +
+    `not the ${expected}% the frame sizes predict (match ${alignment.correlation.toFixed(2)}). ` +
+    `The box has been mapped through the measurement; without that it would have read the wrong part of the dashboard.</span>`;
+}
+
 function compareFrames(preview: HTMLCanvasElement, still: HTMLCanvasElement): string {
   const pa = preview.width / preview.height;
   const sa = still.width / still.height;
@@ -554,9 +733,9 @@ function describe(read: OnDeviceOdometerReading | null): string {
 
 /** One crop, read by the authoritative reader, reported as a card. */
 async function readCrop(
-  label: string, whole: HTMLCanvasElement, note: string,
+  label: string, whole: HTMLCanvasElement, note: string, region?: Region,
 ): Promise<{ card: HTMLElement; read: OnDeviceOdometerReading | null }> {
-  const box = guideBoxIn(whole.width, whole.height);
+  const box = region ?? guideBoxIn(whole.width, whole.height);
   const crop = cropWithPadding(whole, box);
   const started = performance.now();
   let read: OnDeviceOdometerReading | null = null;
@@ -617,8 +796,25 @@ captureBtn.onclick = async () => {
     resultsEl.append(previewRead.card);
 
     if (still) {
+      // Where the box actually points in the still, measured rather than
+      // assumed. Mapping it by the two frames' dimensions is only right when
+      // both came from the same lens, and the whole reason this card exists is
+      // that on some phones they do not.
+      const alignment = measureStillAlignment(preview, still);
+      const previewBox = guideBoxIn(preview.width, preview.height);
+      const mapped =
+        alignment && alignment.trustworthy
+          ? mapPreviewRectByCoverage(
+              { width: preview.width, height: preview.height },
+              { width: still.width, height: still.height },
+              previewBox,
+              alignment.coverage,
+            )
+          : null;
       const stillRead = await readCrop(
-        "still via takePhoto", still, compareFrames(preview, still),
+        "still via takePhoto", still,
+        `${compareFrames(preview, still)}<br>${describeAlignment(alignment)}`,
+        mapped ?? undefined,
       );
       resultsEl.append(stillRead.card);
 

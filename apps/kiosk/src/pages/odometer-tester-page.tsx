@@ -225,6 +225,29 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
         )}
       </dl>
 
+      {diagnostics?.stillAlignment && (
+        // Whether the photo pipeline answered from the same lens as the
+        // preview. It need not: a phone with several rear cameras exposes each
+        // as its own device, and a still from a different one covers a
+        // different field of view — so the guide box, which is placed as a
+        // fraction of the frame, lands on a different part of the dashboard.
+        // The coverage is measured and the box mapped through it, but the
+        // measurement is worth showing, because a phone that does this is
+        // worth knowing about before it is sent to a gate.
+        <div className="rounded-xl border border-kiosk-border p-3 text-left">
+          <p className="mb-1.5 text-[0.7rem] uppercase tracking-wide text-kiosk-muted">Photo pipeline vs preview</p>
+          <p className="text-xs tabular-nums text-kiosk-muted">
+            The preview covers {(diagnostics.stillAlignment.coverage * 100).toFixed(0)}% of the still
+            {" "}(match {diagnostics.stillAlignment.correlation.toFixed(2)}).{" "}
+            {!diagnostics.stillAlignment.trustworthy
+              ? "Too different to match — the still was dropped and the preview burst used."
+              : diagnostics.stillAlignment.asExpected
+                ? "Consistent with one lens; the box maps straight across."
+                : `Expected ${(diagnostics.stillAlignment.expectedCoverage * 100).toFixed(0)}% from the frame sizes, so this phone photographs a different field of view than it previews. The box was mapped through the measurement.`}
+          </p>
+        </div>
+      )}
+
       {diagnostics && diagnostics.candidates.length > 1 && (
         // Which candidate won, and by how much, is the fastest way to tell a
         // phone whose photo pipeline is the problem from one whose focus is.

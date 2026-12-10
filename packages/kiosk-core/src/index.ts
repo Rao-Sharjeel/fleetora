@@ -26,6 +26,10 @@ export { useInstallPrompt } from "./hooks/use-install-prompt";
 
 export { decodeQr } from "./lib/barcode";
 export { toStoredJpeg, focusMetrics, FOCUS_FLOOR } from "./lib/frame-capture";
+export {
+  measureStillAlignment, mapPreviewRectByCoverage, STILL_ALIGNMENT_FLOOR,
+} from "./lib/frame-capture";
+export type { StillAlignment } from "./lib/frame-capture";
 export { readOdometerOnDevice, preloadOdometerModel } from "./lib/odometer-ocr";
 // Exported for the odometer lab (apps/kiosk/odo-lab.html), which needs to
 // report what a given phone's camera can actually do — zoom range above all,
