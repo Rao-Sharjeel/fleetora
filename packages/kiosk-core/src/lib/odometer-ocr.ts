@@ -167,15 +167,21 @@ export interface ReadOdometerOptions {
    * its own label appeared as a false candidate in every real photo tested. */
   excludeValues?: number[];
   /**
-   * Where the operator said the digits are, in `input`'s own pixels.
+   * Where the digits are, in `input`'s own pixels. Everything outside it is
+   * discarded before any reading happens — see `cropToRegion` at the top of
+   * readOdometerOnDevice.
    *
-   * A hint, deliberately not a crop. The capture screen used to crop the frame
-   * to this region before handing it over, which meant a lock that landed on
-   * the wrong thing threw away a perfectly readable photo: on a real gate, a
-   * tap near the odometer locked onto the temperature/fuel gauge panel above
-   * it, and the reader was handed C/H/E/F and blamed for not finding a number
-   * everyone else could see. Read first and read hardest, but the whole frame
-   * and the detector's own boxes are still tried behind it.
+   * This comment used to say the opposite: "a hint, deliberately not a crop".
+   * That was true of the tap-to-lock era, when a lock that landed on the
+   * gauge panel above the odometer would otherwise have thrown away a readable
+   * photo, so the region was read first and hardest while the whole frame
+   * stayed in play behind it. The guide box replaced the lock, and with it the
+   * region became an instruction rather than a guess — the operator is holding
+   * the digits inside a drawn box, and anything else in the frame is what the
+   * box exists to exclude. The code changed; this comment did not, and a stale
+   * comment on a safety-relevant option is worse than none, because it is
+   * believed. The speedometer's "80" and "100" merging into an
+   * odometer-shaped "80100" at 0.99 confidence is what the crop prevents.
    */
   region?: { x: number; y: number; width: number; height: number };
 }

@@ -69,6 +69,11 @@ export interface CaptureDiagnostics {
   /** How the still's field of view compared with the preview's, when there
    *  was a still to compare. Null when ImageCapture produced nothing. */
   stillAlignment: StillAlignment | null;
+  /** Why the still was not offered to the reader, when it was not. */
+  stillRejected?: "unmatched" | "fewer-pixels";
+  /** Pixels the guide box gets in each candidate, which is what the
+   *  recogniser is actually short of. */
+  pixelsOnBox?: { still: number; preview: number };
 }
 
 interface CameraViewProps {
@@ -572,14 +577,53 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
      * operator was looking at.
      */
     let alignment: StillAlignment | null = null;
+    let stillRejected: CaptureDiagnostics["stillRejected"];
+    let pixelsOnBox: CaptureDiagnostics["pixelsOnBox"];
     const still = videoTrack ? await captureStillFrame(videoTrack) : null;
     if (still) {
       alignment = measureStillAlignment(video, still);
       stillCoverageRef.current =
         alignment && alignment.trustworthy ? { canvas: still, coverage: alignment.coverage } : null;
-      if (!alignment || alignment.trustworthy) {
-        consider("still", still);
+
+      /**
+       * A still is only worth having if it puts more pixels on the digits.
+       *
+       * It usually does — that is the whole reason for taking one — but not
+       * under zoom. The zoom slider narrows the *preview's* field of view;
+       * takePhoto() on these phones answers from the photo pipeline at the
+       * sensor's full field of view and ignores it. So at 3x the still spreads
+       * its 4032 pixels over three times as much world, and inside the guide
+       * box it holds about a third of the detail the zoomed preview already
+       * has. Choosing it then makes the reading worse, and the focus score
+       * cannot see that: it measures sharpness, not how many pixels the digits
+       * got.
+       *
+       * This also explains why zooming did not help the reading. It narrowed
+       * the preview and widened the gap.
+       */
+      const guide = guideRect();
+      const mapped = stillCoverageRef.current
+        ? mapPreviewRectByCoverage(
+            { width: video.videoWidth, height: video.videoHeight },
+            { width: still.width, height: still.height },
+            guide ?? { x: 0, y: 0, width: video.videoWidth, height: video.videoHeight },
+            stillCoverageRef.current.coverage,
+          )
+        : null;
+      if (guide && mapped) {
+        pixelsOnBox = {
+          still: Math.round(mapped.width * mapped.height),
+          preview: Math.round(guide.width * guide.height),
+        };
       }
+
+      if (alignment && !alignment.trustworthy) {
+        stillRejected = "unmatched";
+      } else if (pixelsOnBox && pixelsOnBox.still < pixelsOnBox.preview) {
+        stillRejected = "fewer-pixels";
+      }
+      if (!stillRejected) consider("still", still);
+      if (stillRejected) stillCoverageRef.current = null;
     } else {
       stillCoverageRef.current = null;
     }
@@ -603,6 +647,8 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
         score: c.score,
       })),
       stillAlignment: alignment,
+      stillRejected,
+      pixelsOnBox,
     };
 
     if (blurGate && best.score < FOCUS_FLOOR) {

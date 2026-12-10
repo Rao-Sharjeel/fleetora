@@ -236,6 +236,20 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
         // worth knowing about before it is sent to a gate.
         <div className="rounded-xl border border-kiosk-border p-3 text-left">
           <p className="mb-1.5 text-[0.7rem] uppercase tracking-wide text-kiosk-muted">Photo pipeline vs preview</p>
+          {diagnostics.stillRejected && (
+            <p className="mb-1 text-xs text-kiosk-danger">
+              {diagnostics.stillRejected === "unmatched"
+                ? "The still was not a picture of what the preview showed, so it was dropped and the preview burst used."
+                : "The still put fewer pixels on the guide box than the preview already had, so it was dropped — this is what zoom does to the photo pipeline."}
+            </p>
+          )}
+          {diagnostics.pixelsOnBox && (
+            <p className="mb-1 text-xs tabular-nums text-kiosk-muted">
+              Pixels on the box — preview {diagnostics.pixelsOnBox.preview.toLocaleString()}, still{" "}
+              {diagnostics.pixelsOnBox.still.toLocaleString()} (
+              {(diagnostics.pixelsOnBox.still / Math.max(1, diagnostics.pixelsOnBox.preview)).toFixed(2)}×)
+            </p>
+          )}
           <p className="text-xs tabular-nums text-kiosk-muted">
             The preview covers {(diagnostics.stillAlignment.coverage * 100).toFixed(0)}% of the still
             {" "}(match {diagnostics.stillAlignment.correlation.toFixed(2)}).{" "}
