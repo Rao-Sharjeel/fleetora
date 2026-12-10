@@ -121,6 +121,30 @@ const DIGIT_TOKENS: Record<number, string> = {
   631: "5", 933: "6", 29: "7", 27: "8", 1109: "9",
 };
 const DIGIT_INDICES = Object.keys(DIGIT_TOKENS).map(Number);
+
+/**
+ * Index of '.' in the same charset, for odometers that show tenths.
+ *
+ * Plenty of clusters read like `34209.3 KM`, and with digits as the only
+ * tokens the point was simply skipped: the reading came back `342093`, a
+ * number ten times the truth and six digits long, so every plausibility check
+ * waved it through. That is the worst shape a wrong reading can have.
+ *
+ * Verified rather than assumed: PP-OCR's key list is 6623 entries and the
+ * decoder's index is the 1-based line number (blank occupies 0), which was
+ * checked against all ten digit indices above before this one was trusted.
+ */
+const SEPARATOR_INDEX = 466;
+const SEPARATOR = ".";
+const TOKEN_TOKENS: Record<number, string> = { ...DIGIT_TOKENS, [SEPARATOR_INDEX]: SEPARATOR };
+const TOKEN_INDICES = Object.keys(TOKEN_TOKENS).map(Number);
+
+/** Digits an odometer must show before a decimal point is believable. */
+const MIN_WHOLE_DIGITS = 3;
+
+/** Tenths, or at a stretch hundredths. More than that is not an odometer. */
+const MAX_FRACTION_DIGITS = 2;
+
 const CHARSET_SIZE = 6625;
 
 export interface DigitReading {
@@ -132,8 +156,15 @@ export interface DigitReading {
 }
 
 export interface OdometerReading {
-  /** The reading as digits, e.g. "316785". */
+  /** The whole-number reading, e.g. "316785". This is what gets stored: every
+   *  odometer field in the backend is an integer. */
   reading: string;
+  /** Tenths as shown on the cluster, e.g. "3" for 34209.3, or null when the
+   *  odometer showed none. Carried for display and for the operator to
+   *  confirm; never folded into `reading`. */
+  fraction: string | null;
+  /** `reading` with the point put back, e.g. "34209.3" — what to show. */
+  display: string;
   /** Mean confidence across the digits. */
   confidence: number;
   digits: DigitReading[];
@@ -411,6 +442,49 @@ export const RECOGNISER_MIN_DIGITS = MIN_DIGITS;
 export const RECOGNISER_MAX_DIGITS = MAX_DIGITS;
 export const RECOGNISER_CONFIRM_BELOW = DIGIT_CONFIRM_BELOW;
 export { assertCharsetMatches };
+export const RECOGNISER_SEPARATOR = SEPARATOR;
+
+export interface SplitReading {
+  /** The whole-number digits. Everything downstream works on these alone. */
+  digits: DigitReading[];
+  /** The fractional digits, or empty when there is no believable point. */
+  fraction: DigitReading[];
+}
+
+/**
+ * Separates a decoded run into whole and fractional parts.
+ *
+ * A point is only believed where it sits like an odometer's: one of them, at
+ * least MIN_WHOLE_DIGITS in front, and one or two digits behind. Anything else
+ * is treated as a mark the model found on the glass rather than a separator,
+ * and dropped — the digits are kept, because `3.42093` read from a dirty
+ * cluster should still yield 342093 rather than nothing, and because a
+ * separator believed in the wrong place moves the decimal by a factor of ten.
+ *
+ * Dropping is deliberately the default. A missed point costs the tenths, which
+ * no odometer field here can store anyway; a wrongly placed one costs three
+ * orders of magnitude and reads as a plausible number.
+ */
+export function splitDecimal(tokens: DigitReading[]): SplitReading {
+  const at = tokens.reduce<number[]>((acc, t, i) => (t.digit === SEPARATOR ? [...acc, i] : acc), []);
+  const digitsOnly = tokens.filter((t) => t.digit !== SEPARATOR);
+  if (at.length !== 1) return { digits: digitsOnly, fraction: [] };
+
+  const [index] = at;
+  const whole = tokens.slice(0, index);
+  const after = tokens.slice(index + 1);
+  const believable =
+    whole.length >= MIN_WHOLE_DIGITS &&
+    after.length >= 1 &&
+    after.length <= MAX_FRACTION_DIGITS &&
+    !after.some((t) => t.digit === SEPARATOR);
+  return believable ? { digits: whole, fraction: after } : { digits: digitsOnly, fraction: [] };
+}
+
+/** The digits as a string, e.g. "34209" and "3" -> "34209.3". */
+export function formatReading(reading: string, fraction: string | null): string {
+  return fraction ? `${reading}${SEPARATOR}${fraction}` : reading;
+}
 
 function decode(probs: Float32Array, timesteps: number, charsetSize: number): DigitReading[] {
   const digits: DigitReading[] = [];
@@ -420,7 +494,7 @@ function decode(probs: Float32Array, timesteps: number, charsetSize: number): Di
     const row = t * charsetSize;
     let bestIndex = -1;
     let bestProb = 0;
-    for (const index of DIGIT_INDICES) {
+    for (const index of TOKEN_INDICES) {
       const p = probs[row + index];
       if (p > bestProb) {
         bestProb = p;
@@ -432,9 +506,12 @@ function decode(probs: Float32Array, timesteps: number, charsetSize: number): Di
       continue;
     }
     if (bestIndex !== previous) {
+      // Alternatives stay digits-only: they exist to offer the operator
+      // something to tap when a position needs confirming, and "." is never a
+      // useful answer to "which digit is this?".
       const ranked = [...DIGIT_INDICES].sort((a, b) => probs[row + b] - probs[row + a]);
       digits.push({
-        digit: DIGIT_TOKENS[bestIndex],
+        digit: TOKEN_TOKENS[bestIndex],
         confidence: bestProb,
         alternatives: ranked.slice(1, 4).map((i) => DIGIT_TOKENS[i]),
       });
@@ -507,6 +584,10 @@ function cropVariants(source: HTMLCanvasElement, box: TextBox, withContrast: boo
 interface BoxCandidate {
   value: number;
   digits: DigitReading[];
+  /** Tenths, where the cluster showed them. Never part of `value`: every
+   *  odometer field in the backend is an integer, and the whole-number part is
+   *  what the plausibility checks and the stored reading are about. */
+  fraction: string | null;
   agreement: number;
   variants: number;
 }
@@ -520,20 +601,29 @@ async function readBox(
   withContrast: boolean,
   options: ReadOdometerOptions,
 ): Promise<BoxCandidate[]> {
-  const counts = new Map<number, { digits: DigitReading[]; count: number }>();
+  const counts = new Map<number, { digits: DigitReading[]; fraction: string | null; count: number }>();
   let variants = 0;
 
   for (const crop of cropVariants(source, box, withContrast)) {
-    const digits = await recogniseCrop(rec, crop);
+    const { digits, fraction } = splitDecimal(await recogniseCrop(rec, crop));
     if (digits.length < MIN_DIGITS || digits.length > MAX_DIGITS + 1) continue;
     // Compared as a number, not a string: padding sometimes drags a label edge
     // into the crop and it decodes as a leading zero ("0389775" for 389775),
     // which is the same odometer value.
     const value = Number(digits.map((d) => d.digit).join(""));
+    const fractionText = fraction.length ? fraction.map((d) => d.digit).join("") : null;
     variants++;
     const entry = counts.get(value);
-    if (entry) entry.count++;
-    else counts.set(value, { digits, count: 1 });
+    if (entry) {
+      entry.count++;
+      // Variants disagree about the tenths far more than about the whole
+      // number — the last drum is often mid-roll and the point itself is one
+      // or two pixels. The first variant that saw tenths keeps them, and a
+      // variant that saw none does not erase them.
+      entry.fraction ??= fractionText;
+    } else {
+      counts.set(value, { digits, fraction: fractionText, count: 1 });
+    }
   }
   if (!variants) return [];
 
@@ -564,7 +654,7 @@ async function readBox(
 
   const excluded = new Set(options.excludeValues ?? []);
   const out: BoxCandidate[] = [];
-  for (const [value, { digits, count }] of counts) {
+  for (const [value, { digits, fraction, count }] of counts) {
     const text = String(value);
     if (text.length < MIN_DIGITS || text.length > MAX_DIGITS) continue;
     if (excluded.has(value)) continue;
@@ -572,7 +662,7 @@ async function readBox(
     // reads one digit short, so 65393 against a last reading of 653000 looks
     // too small and would be dropped before the mid-roll check could see it.
     // The comparison happens in pickBest instead.
-    out.push({ value, digits, agreement: count, variants });
+    out.push({ value, digits, fraction, agreement: count, variants });
   }
   return out;
 }
@@ -616,6 +706,8 @@ function toReading(best: BoxCandidate): OdometerReading {
     .filter((i) => i >= 0);
   return {
     reading: String(best.value),
+    fraction: best.fraction,
+    display: formatReading(String(best.value), best.fraction),
     confidence: meanConfidence(best.digits),
     digits: best.digits,
     uncertainPositions,
@@ -655,6 +747,10 @@ function asMissingTrailingDigit(
     if (Number(text + "0") > lastOdometer * MID_ROLL_MAX_RATIO) continue;
     return {
       reading: text,
+      // A drum caught mid-roll is exactly the case where the tenths are
+      // moving, so they are not offered as fact.
+      fraction: null,
+      display: text,
       confidence: meanConfidence(candidate.digits),
       digits: candidate.digits,
       uncertainPositions: [text.length],
@@ -699,6 +795,8 @@ function asBelowLastOdometer(
   if (!best || !hasAgreement(best)) return null;
   return {
     reading: String(best.value),
+    fraction: best.fraction,
+    display: formatReading(String(best.value), best.fraction),
     confidence: meanConfidence(best.digits),
     digits: best.digits,
     uncertainPositions: [],

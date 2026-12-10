@@ -58,13 +58,32 @@
     <div class="panel">
       <div class="row">
         <button id="capture" class="primary" disabled>Capture &amp; read</button>
+        <button id="reset">Reset</button>
         <button id="pause">Pause</button>
         <button id="probe">Self-test</button>
         <button id="retry" hidden>Retry camera</button>
       </div>
+      <!--
+        The box is fixed now and the zoom slider is how you fill it. The box
+        was adjustable while its right size was an open question; the answer
+        turned out to depend on standoff, which is the operator's problem to
+        solve with zoom rather than a number to set in advance.
+      -->
       <div class="row" style="margin-top:10px">
-        <label style="flex:1 1 180px">box <input id="boxsize" type="range" min="8" max="45" step="1" /> <span id="boxsizev">—</span></label>
-        <label style="flex:1 1 180px">zoom <input id="zoom" type="range" disabled /> <span id="zoomv">—</span></label>
+        <label style="flex:1 1 100%">zoom <input id="zoom" type="range" disabled /> <span id="zoomv">—</span></label>
+      </div>
+      <!--
+        The decimal point, after the fact. Clusters that show tenths are read
+        as tenths, but which drum the point sits before is the one thing a
+        reader cannot be sure of from pixels alone, and getting it wrong moves
+        the reading by a factor of ten.
+      -->
+      <div class="row" id="pointrow" style="margin-top:10px" hidden>
+        <span>point</span>
+        <button id="pointleft">◀</button>
+        <button id="pointright">▶</button>
+        <button id="pointnone">none</button>
+        <span id="pointval" class="stat"></span>
       </div>
       <!--
         A phone with several rear lenses does not present them as one camera,

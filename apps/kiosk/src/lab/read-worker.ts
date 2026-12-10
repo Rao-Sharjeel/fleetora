@@ -20,7 +20,7 @@
 import * as ort from "onnxruntime-web/wasm";
 import wasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.wasm?url";
 import {
-  decodeDigits, assertCharsetMatches,
+  decodeDigits, assertCharsetMatches, splitDecimal, formatReading,
   RECOGNISER_INPUT_HEIGHT, RECOGNISER_MIN_WIDTH, RECOGNISER_MAX_WIDTH,
   RECOGNISER_MIN_DIGITS, RECOGNISER_MAX_DIGITS,
 } from "@fleetora/kiosk-core/recognise";
@@ -56,8 +56,12 @@ export interface ReadResponse {
   kind: "read";
   seq: number;
   probe?: boolean;
-  /** The digits as read, or "" when the pass produced nothing plausible. */
+  /** The whole-number digits, or "" when the pass found nothing plausible. */
   reading: string;
+  /** Tenths as shown on the cluster, or null. */
+  fraction: string | null;
+  /** What to put on screen: the reading with its point, e.g. "34209.3". */
+  display: string;
   /** Mean per-digit confidence. 0 when there is no reading. */
   confidence: number;
   /** Lowest per-digit confidence — one shaky digit is what goes wrong. */
@@ -115,7 +119,7 @@ void getSession().catch(() => {});
 
 self.onmessage = async (event: MessageEvent<ReadRequest>) => {
   const { bitmap, seq, probe } = event.data;
-  const empty = { reading: "", confidence: 0, weakest: 0, digits: 0 };
+  const empty = { reading: "", fraction: null, display: "", confidence: 0, weakest: 0, digits: 0 };
   try {
     const rec = await getSession();
     const started = performance.now();
@@ -152,13 +156,20 @@ self.onmessage = async (event: MessageEvent<ReadRequest>) => {
     const output = (await rec.run({ [rec.inputNames[0]]: input }))[rec.outputNames[0]];
     const [, timesteps, charsetSize] = output.dims as number[];
     assertCharsetMatches(charsetSize);
-    const digits = decodeDigits(output.data as Float32Array, timesteps, charsetSize);
+    // Split before anything else looks at the run: an odometer showing
+    // "34209.3" decodes as seven tokens, and counting the point as a digit
+    // would both fail the 4-7 digit test differently and turn the value into
+    // 342093 — ten times the truth, and plausible.
+    const { digits, fraction } = splitDecimal(
+      decodeDigits(output.data as Float32Array, timesteps, charsetSize),
+    );
     const ms = performance.now() - started;
 
     // An odometer is 4-7 digits. Anything else has swept in a trip meter or
     // lost a digit off the edge, and showing it would be noise for the
     // stabiliser to chew on.
     const reading = digits.map((d) => d.digit).join("");
+    const fractionText = fraction.length ? fraction.map((d) => d.digit).join("") : null;
     // A leading zero means the pass invented a digit in the margin: the sweep
     // in tools/odometer-sim --live produced "0389775" for 389775 and "0196694"
     // for 196694, and both would otherwise have settled on screen as green,
@@ -176,8 +187,10 @@ self.onmessage = async (event: MessageEvent<ReadRequest>) => {
       ...(plausible
         ? {
             reading,
-            confidence: mean(digits),
-            weakest: Math.min(...digits.map((d) => d.confidence)),
+            fraction: fractionText,
+            display: formatReading(reading, fractionText),
+            confidence: mean([...digits, ...fraction]),
+            weakest: Math.min(...[...digits, ...fraction].map((d) => d.confidence)),
             digits: digits.length,
           }
         : { ...empty, digits: digits.length }),

@@ -319,6 +319,16 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
       ) : (
         <div className="space-y-2 rounded-xl border border-kiosk-border p-3 text-left">
           <OdometerDigits reading={reading.reading} uncertainPositions={reading.uncertainPositions} />
+          {reading.fraction && (
+            // The tenths are read but never stored: every odometer field in
+            // the backend is an integer. Showing them separately keeps that
+            // honest rather than implying a precision the record will not
+            // keep.
+            <p className="text-xs text-kiosk-muted">
+              Cluster showed <span className="font-semibold text-kiosk-text">{reading.display}</span> — the tenths are
+              read but not stored, so the recorded value is {reading.reading}.
+            </p>
+          )}
           <dl className="grid grid-cols-2 gap-2">
             <Metric label="Mean confidence" value={`${(reading.confidence * 100).toFixed(1)}%`} />
             <Metric

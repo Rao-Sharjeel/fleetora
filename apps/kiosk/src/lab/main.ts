@@ -70,7 +70,7 @@ const BOX_ASPECT = 5;
  * operator can resize, or for leaning on the zoom slider to bring the digits
  * up to the box instead of sizing the box down to the digits.
  */
-let boxWidthFraction = 0.2;
+const BOX_WIDTH_FRACTION = 0.2;
 
 const video = document.getElementById("video") as HTMLVideoElement;
 const overlay = document.getElementById("overlay") as HTMLCanvasElement;
@@ -82,8 +82,12 @@ const pauseBtn = document.getElementById("pause") as HTMLButtonElement;
 const retryBtn = document.getElementById("retry") as HTMLButtonElement;
 const zoomEl = document.getElementById("zoom") as HTMLInputElement;
 const zoomVal = document.getElementById("zoomv")!;
-const sizeEl = document.getElementById("boxsize") as HTMLInputElement;
-const sizeVal = document.getElementById("boxsizev")!;
+const resetBtn = document.getElementById("reset") as HTMLButtonElement;
+const pointRow = document.getElementById("pointrow")!;
+const pointLeft = document.getElementById("pointleft") as HTMLButtonElement;
+const pointRight = document.getElementById("pointright") as HTMLButtonElement;
+const pointNone = document.getElementById("pointnone") as HTMLButtonElement;
+const pointVal = document.getElementById("pointval")!;
 const camEl = document.getElementById("camera") as HTMLSelectElement;
 const probeBtn = document.getElementById("probe") as HTMLButtonElement;
 const stillEl = document.getElementById("stillsrc") as HTMLSelectElement;
@@ -118,7 +122,7 @@ interface Region { x: number; y: number; width: number; height: number }
  * centred box is the one a hand reaching past a steering wheel can place.
  */
 function guideBoxIn(width: number, height: number): Region {
-  const w = Math.min(width, width * boxWidthFraction);
+  const w = Math.min(width, width * BOX_WIDTH_FRACTION);
   const h = Math.min(height * 0.6, w / BOX_ASPECT);
   return { x: (width - w) / 2, y: (height - h) / 2, width: w, height: h };
 }
@@ -284,6 +288,32 @@ function finishPass(): void {
   sentAt = 0;
 }
 
+/**
+ * Where the decimal point sits, counted in digits from the right.
+ *
+ * 0 is no point at all. null means "whatever the reader saw", which is the
+ * starting state and the only one that is not the operator's opinion.
+ *
+ * This exists because the point is the one part of the reading that pixels
+ * cannot settle. A cluster showing 34209.3 puts the tenths on a separate drum,
+ * often a different colour, sometimes behind its own window — and the reader
+ * either sees the mark or it doesn't. Getting it wrong is not a small error:
+ * 3420.93 and 342093 are the same digits and a factor of a hundred apart. So
+ * the reading is offered with the point where it was read, and moving it is
+ * two taps rather than a retake.
+ */
+let pointFromRight: number | null = null;
+
+/** A settled reading with the operator's point applied instead of the
+ *  reader's. Takes the display string the stabiliser agreed on. */
+function withPoint(display: string): string {
+  const digits = display.replace(/\D/g, "");
+  const asRead = display.includes(".") ? display.split(".")[1].length : 0;
+  const places = pointFromRight ?? asRead;
+  if (places <= 0 || places >= digits.length) return digits;
+  return `${digits.slice(0, digits.length - places)}.${digits.slice(digits.length - places)}`;
+}
+
 let workerState = "starting";
 let probeResult = "";
 
@@ -313,9 +343,11 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
   lastPass = pass;
   timings.push(pass.ms);
   if (timings.length > 30) timings.shift();
-  raw.unshift(pass.reading || `·${pass.digits}d`);
+  raw.unshift(pass.display || `·${pass.digits}d`);
   if (raw.length > 6) raw.pop();
-  stabiliser.push(pass.reading, pass.confidence);
+  // The display string, not the whole number: "34209.3" and "342093" are
+  // different readings and must not be allowed to vote for each other.
+  stabiliser.push(pass.display, pass.confidence);
 };
 
 // A module worker that fails to load — a missing chunk, a bad MIME type, an
@@ -405,6 +437,14 @@ function draw(): void {
   }
 
   drawReadout(ctx, box, unit, stable);
+  // The point is only editable once there is something to move it in.
+  pointRow.hidden = !stable;
+  if (stable) {
+    const shown = withPoint(stable.reading);
+    const places = shown.includes(".") ? shown.split(".")[1].length : 0;
+    pointVal.innerHTML = `<b>${shown}</b>${pointFromRight === null ? " (as read)" : ""}` +
+      `${places ? ` · ${places} decimal${places > 1 ? "s" : ""}` : " · whole number"}`;
+  }
   paintStats();
 }
 
@@ -423,7 +463,11 @@ function drawReadout(
   // much worse fact than "two of three frames so far agree", and confusing
   // them sends someone looking for a camera fault that is not there.
   const settling = stable ? null : stabiliser.pending();
-  const text = stable ? stable.reading : settling ? settling.reading : "— — — — — —";
+  const text = stable
+    ? withPoint(stable.reading)
+    : settling
+      ? withPoint(settling.reading)
+      : "— — — — — —";
   const baseline = box.y - unit * 9;
   const metrics = ctx.measureText(text);
   const padX = unit * 6;
@@ -459,7 +503,8 @@ function drawReadout(
     ctx.font = `600 ${size * 0.3}px ui-monospace, Menlo, monospace`;
     ctx.fillStyle = "rgba(209,250,229,0.85)";
     ctx.fillText(
-      `${stable.agree}/${stable.of} frames agree · conf ${stable.confidence.toFixed(2)}`,
+      `${stable.agree}/${stable.of} frames agree · conf ${stable.confidence.toFixed(2)}` +
+        (pointFromRight !== null ? " · point moved by hand" : ""),
       overlay.width / 2,
       baseline + size * 0.42,
     );
@@ -510,7 +555,10 @@ function paintStats(): void {
  * focus. A failure means the number was never going to appear whatever it was
  * pointed at.
  */
-const PROBE_DIGITS = "428317";
+// A decimal on purpose: it exercises the recogniser, the separator token and
+// the split in one pass, and the separator is the newest and least proven part
+// of the path.
+const PROBE_DIGITS = "34209.3";
 let probing = false;
 
 function probeImage(): HTMLCanvasElement {
@@ -532,8 +580,8 @@ function probeImage(): HTMLCanvasElement {
 function finishProbe(pass: ReadResponse): void {
   probing = false;
   probeBtn.disabled = false;
-  const got = pass.reading || `nothing (${pass.digits} digits decoded)`;
-  const ok = pass.reading === PROBE_DIGITS;
+  const got = pass.display || `nothing (${pass.digits} digits decoded)`;
+  const ok = pass.display === PROBE_DIGITS;
   probeResult = ok ? `pass ${pass.ms.toFixed(0)}ms` : `READ "${got}"`;
   log(
     pass.error
@@ -721,14 +769,14 @@ function compareFrames(preview: HTMLCanvasElement, still: HTMLCanvasElement): st
 
 function describe(read: OnDeviceOdometerReading | null): string {
   if (!read) return `<span class="big bad">declined</span>`;
-  if (read.belowLastOdometer) return `<span class="big warn">${read.reading}</span> below last`;
+  if (read.belowLastOdometer) return `<span class="big warn">${read.display}</span> below last`;
   const cls = read.confident ? "ok" : "warn";
   const flags = [
     read.confident ? "confident" : "needs confirming",
     read.missingTrailingDigit ? "mid-roll, last digit missing" : "",
     read.uncertainPositions.length ? `uncertain at ${read.uncertainPositions.join(",")}` : "",
   ].filter(Boolean);
-  return `<span class="big ${cls}">${read.reading}</span><br>conf ${read.confidence.toFixed(2)} — ${flags.join("; ")}`;
+  return `<span class="big ${cls}">${read.display}</span><br>conf ${read.confidence.toFixed(2)} — ${flags.join("; ")}`;
 }
 
 /** One crop, read by the authoritative reader, reported as a card. */
@@ -829,8 +877,8 @@ captureBtn.onclick = async () => {
       pair.append(thumbOf(preview), thumbOf(still));
       cmp.append(pair);
       const verdict =
-        previewRead.read && stillRead.read && previewRead.read.reading !== stillRead.read.reading
-          ? `<span class="bad">the two frames read differently (${previewRead.read.reading} vs ${stillRead.read.reading})</span>`
+        previewRead.read && stillRead.read && previewRead.read.display !== stillRead.read.display
+          ? `<span class="bad">the two frames read differently (${previewRead.read.display} vs ${stillRead.read.display})</span>`
           : previewRead.read && !stillRead.read
             ? `<span class="warn">the preview read and the still declined — the still is not framed where the box was aimed</span>`
             : `<span>both frames agree, or both declined</span>`;
@@ -851,9 +899,9 @@ captureBtn.onclick = async () => {
     const authoritative = previewRead.read;
     const agreement = !live
       ? `<span class="warn">no live number was settled</span>`
-      : authoritative && authoritative.reading === live.reading
-        ? `<span class="ok">live readout agreed (${live.reading})</span>`
-        : `<span class="bad">live said ${live.reading}, reader said ${authoritative?.reading ?? "declined"}</span>`;
+      : authoritative && authoritative.display === withPoint(live.reading)
+        ? `<span class="ok">live readout agreed (${withPoint(live.reading)})</span>`
+        : `<span class="bad">live said ${withPoint(live.reading)}, reader said ${authoritative?.display ?? "declined"}</span>`;
     resultsEl.insertAdjacentHTML(
       "afterbegin", `<div class="result"><h3>live vs reader</h3><div>${agreement}</div></div>`,
     );
@@ -868,18 +916,39 @@ captureBtn.onclick = async () => {
   }
 };
 
+/**
+ * Throws away everything the readout is standing on.
+ *
+ * A wrong number that has settled is sticky by design — the stabiliser makes a
+ * displayed value hard to displace, which is what stops it strobing, and it
+ * also means a bad read sits there while the operator waits for it to correct
+ * itself. Clearing by hand is faster than waiting out the staleness timer, and
+ * on a vehicle whose digits are hard to read it is the difference between
+ * aiming again and giving up on the live number.
+ */
+function resetReading(): void {
+  stabiliser.reset();
+  pointFromRight = null;
+  timings.length = 0;
+  raw.length = 0;
+  log("readout reset");
+}
+
+resetBtn.onclick = resetReading;
+
+pointLeft.onclick = () => {
+  const stable = stabiliser.value();
+  const digits = stable ? stable.reading.replace(/\D/g, "").length : 6;
+  pointFromRight = Math.min((pointFromRight ?? 0) + 1, digits - 1);
+};
+pointRight.onclick = () => {
+  pointFromRight = Math.max((pointFromRight ?? 0) - 1, 0);
+};
+pointNone.onclick = () => { pointFromRight = 0; };
+
 pauseBtn.onclick = () => {
   paused = !paused;
   pauseBtn.textContent = paused ? "Resume" : "Pause";
-};
-
-sizeEl.oninput = () => {
-  boxWidthFraction = Number(sizeEl.value) / 100;
-  sizeVal.textContent = `${sizeEl.value}%`;
-  // The crop changed shape, so everything buffered was read from a different
-  // image. Keeping it would let the old box's answer sit over the new one.
-  stabiliser.reset();
-  timings.length = 0;
 };
 
 /**
@@ -913,6 +982,4 @@ async function begin(deviceId?: string): Promise<void> {
 }
 
 retryBtn.onclick = () => { void begin(); };
-sizeVal.textContent = `${Math.round(boxWidthFraction * 100)}%`;
-sizeEl.value = String(Math.round(boxWidthFraction * 100));
 void begin();
