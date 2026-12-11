@@ -1,3 +1,5 @@
+from datetime import date as date_cls, datetime, time, timedelta
+
 from django.db import transaction
 from django.db.models import ProtectedError, Q
 from django.shortcuts import get_object_or_404
@@ -8,9 +10,21 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
 from accounts.access import PermissionRulesMixin, any_of, can_read, crud_rules
+from common.models import FleetSettings
 from audit.models import AuditLogEntry
 from accounts.models import KioskDevice
-from fleet.models import Driver, FuelEntry, Guard, OdometerIssue, OdometerRead, Trip, Vehicle
+from fleet.models import (
+    Driver,
+    FuelEntry,
+    Guard,
+    OdometerIssue,
+    OdometerRead,
+    Trip,
+    TripSchedule,
+    TripScheduleException,
+    Vehicle,
+)
+from fleet import schedules as schedule_engine
 from fleet.serializers import (
     DriverSerializer,
     FuelEntrySerializer,
@@ -22,13 +36,49 @@ from fleet.serializers import (
     OdometerReadSerializer,
     ReadOdometerSerializer,
     ResolveOdometerIssueSerializer,
+    MaterializeOccurrenceSerializer,
     SetAllowedToExitSerializer,
+    SkipOccurrenceSerializer,
     TripPlanSerializer,
+    TripScheduleSerializer,
+    TripSchedulePreviewSerializer,
     TripSerializer,
     VehicleListSerializer,
     VehicleSerializer,
 )
 from fleet.services import OdometerImageTooLarge, extract_odometer_reading
+
+def _parse_date(value: str | None) -> date_cls | None:
+    """A yyyy-mm-dd query parameter, or None when it was not given. A value
+    that is present but unparseable is an error rather than a silent default —
+    a mistyped window should not quietly return the wrong month."""
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValidationError({"detail": f"{value!r} is not a date in yyyy-mm-dd form."})
+
+
+def _displace_for(trip: Trip, blockers, user) -> None:
+    """Skips each recurring occurrence this one-off trip takes the vehicle or
+    driver from, naming the trip in the record so the series can say later why
+    that date is missing."""
+    if not blockers:
+        return
+    schedule_engine.displace(
+        blockers,
+        reason=f"Displaced by {trip.trip_number} — {trip.purpose} to {trip.destination}",
+        user=user,
+    )
+    AuditLogEntry.objects.create(
+        user=user,
+        transaction=f"Recurring trip displaced — {trip.vehicle.registration_number}",
+        previous_value=", ".join(f"{b.schedule.name} on {b.date}" for b in blockers),
+        new_value=trip.trip_number,
+        reason=trip.purpose,
+    )
+
 
 GATE_ANY = ("gate.exit", "gate.entry", "gate.fuel")
 # A gate device or a staff member doing gate work — see accounts.access.
@@ -277,25 +327,33 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         cancel=any_of("trips.edit"),
         gate_out=any_of("gate.exit", kiosk="exit"),
         for_vehicle=KIOSK_OR_GATE,
+        calendar=can_read("trips"),
     )
 
     def create(self, request, *args, **kwargs):
         serializer = TripPlanSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
-        trip = Trip.objects.create(
-            vehicle=data["vehicle"],
-            driver=data["driver"],
-            purpose=data["purpose"],
-            destination=data["destination"],
-            requested_by=data["requested_by"],
-            department=data["department"],
-            planned_out_time=data["planned_out_time"],
-            expected_return=data.get("expected_return"),
-            remarks=data.get("remarks", ""),
-            status=Trip.Status.PLANNED,
-            created_by=request.user if request.user.is_authenticated else None,
-        )
+        user = request.user if request.user.is_authenticated else None
+
+        # One transaction: a recurring trip is never skipped for a one-off
+        # that then failed to save, and the one-off never lands on a date the
+        # series still holds.
+        with transaction.atomic():
+            trip = Trip.objects.create(
+                vehicle=data["vehicle"],
+                driver=data["driver"],
+                purpose=data["purpose"],
+                destination=data["destination"],
+                requested_by=data["requested_by"],
+                department=data["department"],
+                planned_out_time=data["planned_out_time"],
+                expected_return=data.get("expected_return"),
+                remarks=data.get("remarks", ""),
+                status=Trip.Status.PLANNED,
+                created_by=user,
+            )
+            _displace_for(trip, data.get("_blockers") or [], user)
         return Response(TripSerializer(trip).data, status=201)
 
     def update(self, request, *args, **kwargs):
@@ -307,14 +365,18 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        trip.vehicle = data["vehicle"]
-        trip.driver = data["driver"]
-        for field in ("purpose", "destination", "requested_by", "department", "planned_out_time", "remarks"):
-            if field in data:
-                setattr(trip, field, data[field])
-        if "expected_return" in data:
-            trip.expected_return = data["expected_return"]
-        trip.save()
+        with transaction.atomic():
+            trip.vehicle = data["vehicle"]
+            trip.driver = data["driver"]
+            for field in ("purpose", "destination", "requested_by", "department", "planned_out_time", "remarks"):
+                if field in data:
+                    setattr(trip, field, data[field])
+            if "expected_return" in data:
+                trip.expected_return = data["expected_return"]
+            trip.save()
+            # An edit can move a trip onto a recurring date just as a new plan
+            # can, so it goes through the same gate.
+            _displace_for(trip, data.get("_blockers") or [], request.user if request.user.is_authenticated else None)
         return Response(TripSerializer(trip).data)
 
     def partial_update(self, request, *args, **kwargs):
@@ -349,9 +411,27 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         if not vehicle_id:
             raise ValidationError({"vehicle_id": "Required."})
 
-        today = timezone.localdate()
+        # A recurring trip has no row until its date arrives (see
+        # fleet/schedules.py), so today's occurrences are stamped out here,
+        # on the gate's own lookup, before we go looking for a plan. The
+        # nightly command normally gets there first; this is what keeps a
+        # missed run from reading as "this shuttle was never authorized".
+        # Idempotent — the unique constraint on (schedule, occurrence_date)
+        # decides, not this call.
+        schedule_engine.materialize_due()
+
+        today = schedule_engine.today_local()
+        # The company's today, as an instant range. `planned_out_time__date`
+        # would be evaluated in settings.TIME_ZONE (UTC) and disagree with
+        # `today` for any departure near midnight.
+        day_start, day_end = schedule_engine.local_day_bounds(today)
         trip = (
-            Trip.objects.filter(vehicle_id=vehicle_id, status=Trip.Status.PLANNED, planned_out_time__date=today)
+            Trip.objects.filter(
+                vehicle_id=vehicle_id,
+                status=Trip.Status.PLANNED,
+                planned_out_time__gte=day_start,
+                planned_out_time__lt=day_end,
+            )
             .order_by("planned_out_time")
             .first()
         )
@@ -360,6 +440,128 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
 
         expired = Trip.objects.filter(vehicle_id=vehicle_id, status=Trip.Status.PLANNED).exists()
         return Response({"trip": None, "expired": expired})
+
+    @action(detail=False, methods=["get"], url_path="calendar")
+    def calendar(self, request):
+        """Everything on the calendar between two dates: real trips, plus the
+        occurrences recurring schedules will produce but have not written yet.
+
+        One endpoint for both the calendar screen and the dashboard card, so a
+        day that shows two trips in one place cannot show three in the other.
+        Entries are tagged `source` — "trip" for a row that exists, "schedule"
+        for one that is still only a recurrence — because the two support
+        different actions (you can cancel a trip; you can only skip an
+        occurrence).
+        """
+        today = schedule_engine.today_local()
+        from_date = _parse_date(request.query_params.get("from")) or today
+        to_date = _parse_date(request.query_params.get("to")) or from_date + timedelta(days=30)
+        if to_date < from_date:
+            raise ValidationError({"to": "The end of the window is before its start."})
+        if (to_date - from_date).days > schedule_engine.MAX_WINDOW_DAYS:
+            raise ValidationError(
+                {"to": f"Ask for at most {schedule_engine.MAX_WINDOW_DAYS} days at a time."}
+            )
+
+        tz = FleetSettings.tz()
+        # A trip is placed on the calendar by the local date it belongs to:
+        # its occurrence date if it came from a schedule, otherwise the day it
+        # was planned for, falling back to the day it actually left for trips
+        # that predate planning.
+        window_start = schedule_engine.local_datetime(from_date, time.min)
+        window_end = schedule_engine.local_datetime(to_date + timedelta(days=1), time.min)
+        trips = (
+            Trip.objects.select_related("vehicle", "driver", "created_by", "schedule")
+            .filter(
+                Q(occurrence_date__gte=from_date, occurrence_date__lte=to_date)
+                | Q(planned_out_time__gte=window_start, planned_out_time__lt=window_end)
+                | Q(
+                    planned_out_time__isnull=True,
+                    out_time__gte=window_start,
+                    out_time__lt=window_end,
+                )
+            )
+            .distinct()
+        )
+
+        entries = []
+        for trip in trips:
+            anchor_dt = trip.planned_out_time or trip.out_time
+            day = trip.occurrence_date or (anchor_dt.astimezone(tz).date() if anchor_dt else None)
+            if day is None:
+                continue
+            entries.append(
+                {
+                    "source": "trip",
+                    "date": day,
+                    "trip": TripSerializer(trip).data,
+                    "schedule_id": trip.schedule_id,
+                    "schedule_name": trip.schedule.name if trip.schedule_id else "",
+                    "blocked_by": "",
+                    # The same field name a schedule occurrence carries, so the
+                    # calendar has one time to show per entry whatever its source.
+                    "departs_at": anchor_dt,
+                }
+            )
+
+        materialized = {
+            (entry["schedule_id"], entry["date"]) for entry in entries if entry["schedule_id"]
+        }
+        # Which (vehicle|driver, local date) pairs are already spoken for by a
+        # one-off plan. An occurrence that lands on one of these will not
+        # become a trip when its date arrives, and saying nothing would have
+        # the calendar promise a trip that never runs — the owner would only
+        # find out afterwards.
+        committed: set[tuple] = set()
+        for entry in entries:
+            trip_data = entry["trip"]
+            if not trip_data or entry["schedule_id"]:
+                continue  # a schedule's own trip does not block its own series
+            if trip_data.get("status") not in ("planned", "open"):
+                continue
+            committed.add(("vehicle", str(trip_data.get("vehicle_id")), entry["date"]))
+            committed.add(("driver", str(trip_data.get("driver_id")), entry["date"]))
+
+        active = TripSchedule.objects.select_related("vehicle", "driver").filter(is_active=True)
+        for occurrence in schedule_engine.occurrences(active, from_date, to_date):
+            if (occurrence.schedule.id, occurrence.date) in materialized:
+                continue  # already on the calendar as a real trip
+            blocked_by = ""
+            for kind, held_id, day in committed:
+                if day != occurrence.date:
+                    continue
+                if kind == "vehicle" and held_id == str(occurrence.schedule.vehicle_id):
+                    blocked_by = "vehicle"
+                elif kind == "driver" and held_id == str(occurrence.schedule.driver_id):
+                    blocked_by = blocked_by or "driver"
+            entries.append(
+                {
+                    "source": "schedule",
+                    "date": occurrence.date,
+                    "trip": None,
+                    # Non-empty when this occurrence will not run: the vehicle
+                    # or driver is committed elsewhere that day.
+                    "blocked_by": blocked_by,
+                    "schedule_id": occurrence.schedule.id,
+                    "schedule_name": occurrence.schedule.name,
+                    "vehicle_id": occurrence.schedule.vehicle_id,
+                    "vehicle_registration_number": occurrence.schedule.vehicle.registration_number,
+                    "driver_id": occurrence.schedule.driver_id,
+                    "driver_name": occurrence.schedule.driver.name,
+                    "purpose": occurrence.schedule.purpose,
+                    "destination": occurrence.schedule.destination,
+                    "departs_at": occurrence.departs_at,
+                    "returns_at": occurrence.returns_at,
+                }
+            )
+
+        entries.sort(
+            key=lambda entry: (
+                entry["date"],
+                entry.get("departs_at") or schedule_engine.local_datetime(entry["date"], time.min),
+            )
+        )
+        return Response({"from": from_date, "to": to_date, "entries": entries})
 
     @action(detail=False, methods=["post"], url_path="gate-out")
     def gate_out(self, request):
@@ -400,6 +602,199 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
                 vehicle.save(update_fields=["status"])
 
         return Response(TripSerializer(trip).data, status=200)
+
+
+class TripScheduleViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
+    """Recurring trips: a fixed route, driver, vehicle and time, repeating.
+
+    Reuses the trips.* permissions rather than introducing trip_schedules.*:
+    authorizing the Tuesday shuttle for the next six months is the same
+    authority as planning Tuesday's trip by hand, and a separate codename
+    would need catalog and role plumbing to tell exactly the same group of
+    users apart (the same argument odometer_reads makes in accounts/access.py).
+    """
+
+    queryset = TripSchedule.objects.select_related("vehicle", "driver", "created_by").prefetch_related(
+        "exceptions"
+    )
+    serializer_class = TripScheduleSerializer
+    filterset_fields = ["is_active", "vehicle", "driver"]
+
+    permission_rules = {
+        "list": can_read("trips"),
+        "retrieve": can_read("trips"),
+        "create": any_of("trips.create"),
+        "update": any_of("trips.edit"),
+        "partial_update": any_of("trips.edit"),
+        "destroy": any_of("trips.edit"),
+        "preview": any_of("trips.create", "trips.edit"),
+        "occurrences": can_read("trips"),
+        "materialize": any_of("trips.edit"),
+        "skip": any_of("trips.edit"),
+        "unskip": any_of("trips.edit"),
+    }
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user if self.request.user.is_authenticated else None)
+        # Today's and tomorrow's occurrences exist immediately, so a schedule
+        # created this morning for this morning still reaches the gate.
+        schedule_engine.materialize(serializer.instance, schedule_engine.today_local() + timedelta(days=1))
+
+    def destroy(self, request, *args, **kwargs):
+        """Deactivates rather than deletes. Trips already stamped out of this
+        schedule reference it, and a company's movement history must not
+        change shape because somebody retired a route."""
+        schedule = self.get_object()
+        schedule.is_active = False
+        schedule.save(update_fields=["is_active"])
+        AuditLogEntry.objects.create(
+            user=request.user if request.user.is_authenticated else None,
+            transaction=f"Recurring trip deactivated — {schedule.name}",
+            previous_value="Active",
+            new_value="Inactive",
+        )
+        # Future occurrences were never rows, so there is nothing to clean up
+        # beyond the plans already materialized but not yet departed.
+        Trip.objects.filter(
+            schedule=schedule,
+            status=Trip.Status.PLANNED,
+            occurrence_date__gte=schedule_engine.today_local(),
+        ).update(
+            status=Trip.Status.CANCELLED,
+            cancelled_at=timezone.now(),
+            cancel_reason="Recurring schedule deactivated",
+        )
+        return Response(TripScheduleSerializer(schedule).data)
+
+    @action(detail=False, methods=["post"], url_path="preview")
+    def preview(self, request):
+        """Dry run: the dates this pattern would claim, and the ones it could
+        not. The schedule form calls this as the user edits, so a six-month
+        series never fails at the gate on a clash nobody was shown."""
+        serializer = TripSchedulePreviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        # Unsaved on purpose — a preview must never leave a row behind. It has
+        # a pk (the UUID default) so the conflict queries can exclude it.
+        draft = TripSchedule(
+            vehicle=data["vehicle"],
+            driver=data["driver"],
+            departure_time=data["departure_time"],
+            expected_return_time=data.get("expected_return_time"),
+            frequency=data["frequency"],
+            weekdays=data.get("weekdays") or [],
+            day_of_month=data.get("day_of_month"),
+            start_date=data["start_date"],
+            end_date=data.get("end_date"),
+        )
+
+        start = max(data["start_date"], schedule_engine.today_local())
+        end = start + timedelta(days=data["days"])
+        if data.get("end_date"):
+            end = min(end, data["end_date"])
+        try:
+            days = schedule_engine.occurrence_dates(draft, start, end)
+        except ValueError as exc:
+            raise ValidationError({"days": str(exc)})
+
+        clashes = schedule_engine.conflicts_for(
+            draft, days, exclude_schedule_pk=data.get("schedule_id") or draft.pk
+        )
+        return Response(
+            {
+                "from": start,
+                "to": end,
+                "occurrences": [
+                    {
+                        "date": day,
+                        "departs_at": schedule_engine.local_datetime(day, draft.departure_time),
+                        "conflict": clashes.get(day, ""),
+                    }
+                    for day in days
+                ],
+                "total": len(days),
+                "conflict_count": len(clashes),
+            }
+        )
+
+    @action(detail=True, methods=["get"], url_path="occurrences")
+    def occurrences(self, request, pk=None):
+        schedule = self.get_object()
+        today = schedule_engine.today_local()
+        from_date = _parse_date(request.query_params.get("from")) or today
+        to_date = _parse_date(request.query_params.get("to")) or from_date + timedelta(days=60)
+        try:
+            found = schedule_engine.occurrences([schedule], from_date, to_date)
+        except ValueError as exc:
+            raise ValidationError({"to": str(exc)})
+        return Response(
+            [
+                {
+                    "date": occurrence.date,
+                    "departs_at": occurrence.departs_at,
+                    "returns_at": occurrence.returns_at,
+                    "trip": TripSerializer(occurrence.trip).data if occurrence.trip else None,
+                }
+                for occurrence in found
+            ]
+        )
+
+    @action(detail=True, methods=["post"], url_path="materialize")
+    def materialize(self, request, pk=None):
+        """Turns one future occurrence into a real planned trip, so it can be
+        edited or cancelled on its own without touching the series."""
+        schedule = self.get_object()
+        serializer = MaterializeOccurrenceSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            trip = schedule_engine.materialize_one(schedule, serializer.validated_data["date"])
+        except ValueError as exc:
+            raise ValidationError({"date": str(exc)})
+        return Response(TripSerializer(trip).data, status=201)
+
+    @action(detail=True, methods=["post"], url_path="skip")
+    def skip(self, request, pk=None):
+        """Takes one date out of the series — a holiday, or the week the
+        vehicle is in the workshop. Cancels the plan too if that date had
+        already been materialized."""
+        schedule = self.get_object()
+        serializer = SkipOccurrenceSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        day = serializer.validated_data["date"]
+        reason = serializer.validated_data.get("reason", "")
+
+        if not schedule_engine.matches(schedule, day):
+            raise ValidationError({"date": "That schedule does not run on that date."})
+
+        TripScheduleException.objects.update_or_create(
+            schedule=schedule,
+            date=day,
+            defaults={
+                "action": TripScheduleException.Action.SKIPPED,
+                "reason": reason,
+                "created_by": request.user if request.user.is_authenticated else None,
+            },
+        )
+        Trip.objects.filter(schedule=schedule, occurrence_date=day, status=Trip.Status.PLANNED).update(
+            status=Trip.Status.CANCELLED,
+            cancelled_at=timezone.now(),
+            cancel_reason=reason or "Occurrence skipped",
+        )
+        return Response(TripScheduleSerializer(schedule).data)
+
+    @action(detail=True, methods=["post"], url_path="unskip")
+    def unskip(self, request, pk=None):
+        """Puts a skipped date back. Does not resurrect the cancelled plan —
+        materialization will create a fresh one, which is the right record of
+        what actually happened."""
+        schedule = self.get_object()
+        serializer = MaterializeOccurrenceSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        TripScheduleException.objects.filter(
+            schedule=schedule, date=serializer.validated_data["date"]
+        ).delete()
+        return Response(TripScheduleSerializer(self.get_object()).data)
 
 
 class FuelEntryViewSet(PermissionRulesMixin, viewsets.ModelViewSet):

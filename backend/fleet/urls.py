@@ -6,6 +6,7 @@ from fleet.views import (
     GuardViewSet,
     OdometerIssueViewSet,
     OdometerReadViewSet,
+    TripScheduleViewSet,
     TripViewSet,
     VehicleViewSet,
 )
@@ -15,6 +16,7 @@ router.register("vehicles", VehicleViewSet, basename="vehicle")
 router.register("drivers", DriverViewSet, basename="driver")
 router.register("guards", GuardViewSet, basename="guard")
 router.register("trips", TripViewSet, basename="trip")
+router.register("trip-schedules", TripScheduleViewSet, basename="trip-schedule")
 router.register("fuel-entries", FuelEntryViewSet, basename="fuel-entry")
 router.register("odometer-issues", OdometerIssueViewSet, basename="odometer-issue")
 router.register("odometer-reads", OdometerReadViewSet, basename="odometer-read")

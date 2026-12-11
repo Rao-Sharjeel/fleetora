@@ -1,7 +1,8 @@
 import base64
 import io
-from datetime import timedelta
+from datetime import date, time as dt_time, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from PIL import Image
 
@@ -10,8 +11,19 @@ from django.utils import timezone
 
 from accounts.models import KioskDevice, Permission, User
 from audit.models import AuditLogEntry
+from common.models import FleetSettings
 from common.testing import TenantAPITestCase
-from fleet.models import Driver, FuelEntry, OdometerIssue, OdometerRead, Trip, Vehicle
+from fleet import schedules as schedule_engine
+from fleet.models import (
+    Driver,
+    FuelEntry,
+    OdometerIssue,
+    OdometerRead,
+    Trip,
+    TripSchedule,
+    TripScheduleException,
+    Vehicle,
+)
 from fleet.services import choose_reading
 
 
@@ -609,3 +621,511 @@ class OdometerReadTrailTests(TenantAPITestCase):
     def test_a_vehicle_that_does_not_exist_is_rejected(self):
         response = self.file(vehicleId="00000000-0000-0000-0000-000000000000")
         self.assertEqual(response.status_code, 400)
+
+
+class TripScheduleTests(TenantAPITestCase):
+    """Recurring trips: fixed route, driver, vehicle and time.
+
+    The invariant worth protecting is that nothing in the future is a row.
+    Occurrences are computed (fleet/schedules.py) and a Trip appears only when
+    the date arrives or somebody edits that one date — so these tests check
+    the arithmetic, and then check that materializing is idempotent and honest
+    about what it could not claim.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.make_user("incharge")
+        self.vehicle = Vehicle.objects.create(
+            registration_number="SCH-1111", company="Head Office", make="Toyota", model="Coaster",
+            year=2022, colour="White", fuel_type=Vehicle.FuelType.DIESEL,
+            expected_fuel_average_kmpl=8, current_odometer=10000,
+        )
+        self.driver = Driver.objects.create(
+            name="Shuttle Driver", company_id_code="SCH-EMP-1", cnic="12345-7654321-1", mobile="0300-7654321",
+            licence_number="LHR-900", licence_category="HTV", licence_expiry="2030-01-01", department="Admin",
+        )
+        settings_row = FleetSettings.load()
+        settings_row.timezone = "Asia/Karachi"
+        settings_row.save(update_fields=["timezone"])
+
+    def schedule_payload(self, **overrides):
+        payload = {
+            "name": "Morning staff shuttle",
+            "vehicleId": str(self.vehicle.id),
+            "driverId": str(self.driver.id),
+            "purpose": "Staff transport",
+            "destination": "Gulberg",
+            "requestedBy": "HR",
+            "department": "Admin",
+            "departureTime": "08:00:00",
+            "expectedReturnTime": "10:00:00",
+            "frequency": "weekly",
+            "weekdays": [0, 1, 2, 3, 4],
+            "startDate": "2027-03-01",  # a Monday
+            "endDate": "2027-03-31",
+        }
+        payload.update(overrides)
+        return payload
+
+    def make_schedule(self, **fields):
+        defaults = dict(
+            name="Morning staff shuttle",
+            vehicle=self.vehicle,
+            driver=self.driver,
+            purpose="Staff transport",
+            destination="Gulberg",
+            requested_by="HR",
+            department="Admin",
+            departure_time=dt_time(8, 0),
+            expected_return_time=dt_time(10, 0),
+            frequency=TripSchedule.Frequency.WEEKLY,
+            weekdays=[0, 1, 2, 3, 4],
+            start_date=date(2027, 3, 1),
+            end_date=date(2027, 3, 31),
+            created_by=self.admin,
+        )
+        defaults.update(fields)
+        return TripSchedule.objects.create(**defaults)
+
+    # --- the arithmetic ---
+
+    def test_weekly_expansion_hits_only_the_chosen_weekdays(self):
+        schedule = self.make_schedule(weekdays=[0, 2])  # Mondays and Wednesdays
+        days = schedule_engine.occurrence_dates(schedule, date(2027, 3, 1), date(2027, 3, 14))
+        self.assertEqual(
+            days,
+            [date(2027, 3, 1), date(2027, 3, 3), date(2027, 3, 8), date(2027, 3, 10)],
+        )
+
+    def test_the_end_date_is_inclusive(self):
+        schedule = self.make_schedule(frequency=TripSchedule.Frequency.DAILY, end_date=date(2027, 3, 3))
+        days = schedule_engine.occurrence_dates(schedule, date(2027, 3, 1), date(2027, 3, 10))
+        self.assertEqual(days, [date(2027, 3, 1), date(2027, 3, 2), date(2027, 3, 3)])
+
+    def test_dates_before_the_start_are_not_occurrences(self):
+        schedule = self.make_schedule(frequency=TripSchedule.Frequency.DAILY, start_date=date(2027, 3, 5))
+        days = schedule_engine.occurrence_dates(schedule, date(2027, 3, 1), date(2027, 3, 6))
+        self.assertEqual(days, [date(2027, 3, 5), date(2027, 3, 6)])
+
+    def test_a_monthly_schedule_on_the_31st_skips_short_months(self):
+        schedule = self.make_schedule(
+            frequency=TripSchedule.Frequency.MONTHLY,
+            day_of_month=31,
+            start_date=date(2027, 1, 1),
+            end_date=date(2027, 5, 31),
+        )
+        days = schedule_engine.occurrence_dates(schedule, date(2027, 1, 1), date(2027, 4, 30))
+        # February and April have no 31st, and the date is not quietly moved.
+        self.assertEqual(days, [date(2027, 1, 31), date(2027, 3, 31)])
+
+    def test_departure_is_the_companys_wall_clock_not_the_servers(self):
+        schedule = self.make_schedule()
+        departs = schedule_engine.Occurrence(schedule, date(2027, 3, 1)).departs_at
+        self.assertEqual(departs.hour, 8)
+        # Asia/Karachi is UTC+5 year round, so 08:00 local is 03:00 stored.
+        self.assertEqual(departs.astimezone(ZoneInfo("UTC")).hour, 3)
+
+    def test_an_overnight_trip_returns_the_next_day(self):
+        schedule = self.make_schedule(departure_time=dt_time(22, 0), expected_return_time=dt_time(6, 0))
+        occurrence = schedule_engine.Occurrence(schedule, date(2027, 3, 1))
+        self.assertEqual(occurrence.returns_at.date(), date(2027, 3, 2))
+
+    def test_a_skipped_date_is_not_an_occurrence(self):
+        schedule = self.make_schedule()
+        TripScheduleException.objects.create(
+            schedule=schedule, date=date(2027, 3, 2), action=TripScheduleException.Action.SKIPPED,
+            reason="Public holiday",
+        )
+        days = schedule_engine.occurrence_dates(schedule, date(2027, 3, 1), date(2027, 3, 3))
+        self.assertEqual(days, [date(2027, 3, 1), date(2027, 3, 3)])
+
+    def test_an_absurd_window_is_refused(self):
+        schedule = self.make_schedule()
+        with self.assertRaises(ValueError):
+            schedule_engine.occurrence_dates(schedule, date(2027, 1, 1), date(2030, 1, 1))
+
+    # --- materializing ---
+
+    def test_materializing_creates_one_trip_per_occurrence(self):
+        schedule = self.make_schedule(frequency=TripSchedule.Frequency.DAILY)
+        created = schedule_engine.materialize(
+            schedule, date(2027, 3, 3), from_date=date(2027, 3, 1)
+        )
+        self.assertEqual(len(created), 3)
+        trip = created[0]
+        self.assertEqual(trip.status, Trip.Status.PLANNED)
+        self.assertEqual(trip.occurrence_date, date(2027, 3, 1))
+        self.assertEqual(trip.destination, "Gulberg")
+        self.assertEqual(trip.planned_out_time.astimezone(ZoneInfo("Asia/Karachi")).hour, 8)
+
+    def test_materializing_twice_is_a_no_op(self):
+        schedule = self.make_schedule(frequency=TripSchedule.Frequency.DAILY)
+        schedule_engine.materialize(schedule, date(2027, 3, 3), from_date=date(2027, 3, 1))
+        again = schedule_engine.materialize(schedule, date(2027, 3, 3), from_date=date(2027, 3, 1))
+        self.assertEqual(again, [])
+        self.assertEqual(Trip.objects.filter(schedule=schedule).count(), 3)
+
+    def test_a_date_already_taken_is_recorded_as_a_conflict_not_dropped(self):
+        Trip.objects.create(
+            vehicle=self.vehicle, driver=self.driver, purpose="One-off", destination="Factory",
+            requested_by="Ops", department="Admin", status=Trip.Status.PLANNED,
+            planned_out_time=schedule_engine.local_datetime(date(2027, 3, 2), dt_time(9, 0)),
+        )
+        schedule = self.make_schedule(frequency=TripSchedule.Frequency.DAILY)
+        created = schedule_engine.materialize(schedule, date(2027, 3, 3), from_date=date(2027, 3, 1))
+
+        self.assertEqual([trip.occurrence_date for trip in created], [date(2027, 3, 1), date(2027, 3, 3)])
+        conflict = TripScheduleException.objects.get(schedule=schedule, date=date(2027, 3, 2))
+        self.assertEqual(conflict.action, TripScheduleException.Action.CONFLICT)
+        self.assertIn("vehicle", conflict.reason)
+
+    def test_materializing_one_occurrence_on_demand(self):
+        schedule = self.make_schedule(frequency=TripSchedule.Frequency.DAILY)
+        trip = schedule_engine.materialize_one(schedule, date(2027, 3, 4))
+        self.assertEqual(trip.occurrence_date, date(2027, 3, 4))
+        # Asking again returns the same trip rather than a second one.
+        self.assertEqual(schedule_engine.materialize_one(schedule, date(2027, 3, 4)).id, trip.id)
+
+    def test_materializing_a_date_the_schedule_does_not_run_is_refused(self):
+        schedule = self.make_schedule(weekdays=[0])  # Mondays only
+        with self.assertRaises(ValueError):
+            schedule_engine.materialize_one(schedule, date(2027, 3, 2))  # a Tuesday
+
+    # --- the API ---
+
+    def test_creating_a_schedule_writes_no_future_trips(self):
+        response = self.as_user(self.admin).post(
+            "/api/trip-schedules/", self.schedule_payload(), format="json"
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["name"], "Morning staff shuttle")
+        # March 2027 is entirely in the future of this suite's clock, so the
+        # whole series must still be unwritten.
+        self.assertEqual(Trip.objects.filter(schedule_id=response.data["id"]).count(), 0)
+
+    def test_a_weekly_schedule_with_no_weekdays_is_refused(self):
+        response = self.as_user(self.admin).post(
+            "/api/trip-schedules/", self.schedule_payload(weekdays=[]), format="json"
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("weekdays", response.data)
+
+    def test_an_end_date_before_the_start_is_refused(self):
+        response = self.as_user(self.admin).post(
+            "/api/trip-schedules/", self.schedule_payload(endDate="2027-02-01"), format="json"
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_a_blocked_vehicle_cannot_be_scheduled(self):
+        self.vehicle.allowed_to_exit = False
+        self.vehicle.allowed_to_exit_reason = "Overdue service"
+        self.vehicle.save(update_fields=["allowed_to_exit", "allowed_to_exit_reason"])
+        response = self.as_user(self.admin).post(
+            "/api/trip-schedules/", self.schedule_payload(), format="json"
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("vehicle_id", response.data)
+
+    def test_the_preview_reports_conflicts_without_writing_anything(self):
+        self.make_schedule(frequency=TripSchedule.Frequency.DAILY, start_date=date(2027, 3, 1))
+        response = self.as_user(self.admin).post(
+            "/api/trip-schedules/preview/",
+            {
+                "vehicleId": str(self.vehicle.id),
+                "driverId": str(self.driver.id),
+                "departureTime": "14:00:00",
+                "frequency": "daily",
+                "startDate": "2027-03-01",
+                "endDate": "2027-03-05",
+                "days": 60,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["conflict_count"], response.data["total"])
+        self.assertIn("already has this vehicle", response.data["occurrences"][0]["conflict"])
+        self.assertEqual(TripSchedule.objects.count(), 1)  # the preview saved nothing
+
+    def test_skipping_a_date_cancels_a_plan_already_stamped_out(self):
+        schedule = self.make_schedule(frequency=TripSchedule.Frequency.DAILY)
+        trip = schedule_engine.materialize_one(schedule, date(2027, 3, 4))
+        response = self.as_user(self.admin).post(
+            f"/api/trip-schedules/{schedule.id}/skip/",
+            {"date": "2027-03-04", "reason": "Public holiday"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        trip.refresh_from_db()
+        self.assertEqual(trip.status, Trip.Status.CANCELLED)
+        self.assertEqual(trip.cancel_reason, "Public holiday")
+        self.assertEqual(
+            schedule_engine.occurrence_dates(schedule, date(2027, 3, 4), date(2027, 3, 4)), []
+        )
+
+    def test_deleting_a_schedule_deactivates_it_and_cancels_future_plans(self):
+        schedule = self.make_schedule(frequency=TripSchedule.Frequency.DAILY, start_date=date(2027, 3, 1))
+        trip = schedule_engine.materialize_one(schedule, date(2027, 3, 4))
+        response = self.as_user(self.admin).delete(f"/api/trip-schedules/{schedule.id}/")
+        self.assertEqual(response.status_code, 200, response.data)
+        schedule.refresh_from_db()
+        trip.refresh_from_db()
+        self.assertFalse(schedule.is_active)
+        self.assertEqual(trip.status, Trip.Status.CANCELLED)
+        self.assertTrue(TripSchedule.objects.filter(pk=schedule.pk).exists())
+
+    def test_the_calendar_shows_real_trips_and_future_occurrences_together(self):
+        schedule = self.make_schedule(frequency=TripSchedule.Frequency.DAILY)
+        schedule_engine.materialize_one(schedule, date(2027, 3, 1))
+        response = self.as_user(self.admin).get(
+            "/api/trips/calendar/", {"from": "2027-03-01", "to": "2027-03-03"}
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        by_source = {}
+        for entry in response.data["entries"]:
+            by_source.setdefault(entry["source"], []).append(entry["date"])
+        self.assertEqual(by_source["trip"], [date(2027, 3, 1)])
+        self.assertEqual(by_source["schedule"], [date(2027, 3, 2), date(2027, 3, 3)])
+
+    def test_the_calendar_refuses_an_unbounded_window(self):
+        response = self.as_user(self.admin).get(
+            "/api/trips/calendar/", {"from": "2027-01-01", "to": "2029-01-01"}
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_a_viewer_can_read_the_calendar_but_not_create_a_schedule(self):
+        viewer = self.make_user("viewer", user_type=User.UserType.STAFF)
+        viewer.direct_permissions.set(Permission.objects.filter(codename__in=["trips.view"]))
+        client = self.as_user(viewer)
+        self.assertEqual(client.get("/api/trips/calendar/").status_code, 200)
+        self.assertEqual(
+            client.post("/api/trip-schedules/", self.schedule_payload(), format="json").status_code, 403
+        )
+
+    def test_the_gate_finds_a_recurring_trip_that_was_never_materialized(self):
+        """The lookup itself stamps out today's occurrence — see
+        TripViewSet.for_vehicle. Without that, a missed nightly run would read
+        at the gate as "this vehicle was never authorized"."""
+        today = schedule_engine.today_local()
+        self.make_schedule(
+            frequency=TripSchedule.Frequency.DAILY, start_date=today, end_date=today
+        )
+        self.assertEqual(Trip.objects.count(), 0)
+
+        response = self.as_user(self.admin).get(
+            "/api/trips/for-vehicle/", {"vehicle_id": str(self.vehicle.id)}
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIsNotNone(response.data["trip"])
+        self.assertEqual(response.data["trip"]["destination"], "Gulberg")
+
+
+class DisplacingRecurringTripsTests(TenantAPITestCase):
+    """What happens when a one-off plan wants a vehicle a recurring trip holds.
+
+    The rule: refused by default, with the facts — which series, which date,
+    and whether the vehicle or the driver is taken — and displaceable only on
+    an explicit second request. Before this, a one-off was accepted silently
+    and the series lost that day with nobody told.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.make_user("incharge")
+        self.vehicle = Vehicle.objects.create(
+            registration_number="DSP-1111", company="Head Office", make="Toyota", model="Coaster",
+            year=2022, colour="White", fuel_type=Vehicle.FuelType.DIESEL,
+            expected_fuel_average_kmpl=8, current_odometer=10000,
+        )
+        self.other_vehicle = Vehicle.objects.create(
+            registration_number="DSP-2222", company="Head Office", make="Honda", model="Civic",
+            year=2023, colour="Black", fuel_type=Vehicle.FuelType.PETROL,
+            expected_fuel_average_kmpl=12, current_odometer=2000,
+        )
+        self.driver = Driver.objects.create(
+            name="Shuttle Driver", company_id_code="DSP-EMP-1", cnic="12345-1111111-1", mobile="0300-1111111",
+            licence_number="LHR-801", licence_category="HTV", licence_expiry="2030-01-01", department="Admin",
+        )
+        self.other_driver = Driver.objects.create(
+            name="Relief Driver", company_id_code="DSP-EMP-2", cnic="12345-2222222-2", mobile="0300-2222222",
+            licence_number="LHR-802", licence_category="LTV", licence_expiry="2030-01-01", department="Admin",
+        )
+        # Runs every day, so "tomorrow" is always an occurrence whenever this
+        # suite happens to run.
+        self.today = schedule_engine.today_local()
+        self.tomorrow = self.today + timedelta(days=1)
+        self.schedule = TripSchedule.objects.create(
+            name="Morning staff shuttle",
+            vehicle=self.vehicle,
+            driver=self.driver,
+            purpose="Staff transport",
+            destination="Gulberg",
+            requested_by="HR",
+            department="Admin",
+            departure_time=dt_time(8, 0),
+            frequency=TripSchedule.Frequency.DAILY,
+            start_date=self.today,
+            end_date=self.today + timedelta(days=30),
+            created_by=self.admin,
+        )
+
+    def one_off(self, day, **overrides):
+        payload = {
+            "vehicleId": str(self.vehicle.id),
+            "driverId": str(self.other_driver.id),
+            "purpose": "Client visit",
+            "destination": "Karachi",
+            "requestedBy": "Sales",
+            "department": "Sales",
+            "plannedOutTime": schedule_engine.local_datetime(day, dt_time(14, 0)).isoformat(),
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_a_one_off_on_a_recurring_date_is_refused_with_the_facts(self):
+        response = self.as_user(self.admin).post(
+            "/api/trips/", self.one_off(self.tomorrow), format="json"
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("Morning staff shuttle", str(response.data["detail"]))
+        self.assertIn("08:00", str(response.data["detail"]))
+        blocker = response.data["blocking_schedules"][0]
+        self.assertEqual(blocker["name"], "Morning staff shuttle")
+        self.assertEqual(blocker["which"], "vehicle")
+        # DRF stringifies everything inside an error payload, so the date
+        # reaches the client in ISO form.
+        self.assertEqual(str(blocker["date"]), self.tomorrow.isoformat())
+        # Nothing was written by the refusal.
+        self.assertEqual(Trip.objects.count(), 0)
+        self.assertEqual(TripScheduleException.objects.count(), 0)
+
+    def test_the_driver_being_the_one_committed_is_named_as_such(self):
+        response = self.as_user(self.admin).post(
+            "/api/trips/",
+            self.one_off(
+                self.tomorrow, vehicleId=str(self.other_vehicle.id), driverId=str(self.driver.id)
+            ),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["blocking_schedules"][0]["which"], "driver")
+        self.assertIn("driver", str(response.data["detail"]))
+
+    def test_displacing_skips_that_date_and_records_who_did_it(self):
+        response = self.as_user(self.admin).post(
+            "/api/trips/", self.one_off(self.tomorrow, displaceSchedules=True), format="json"
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+
+        exception = TripScheduleException.objects.get(schedule=self.schedule, date=self.tomorrow)
+        # SKIPPED, not CONFLICT: this was a decision, and it is attributed.
+        self.assertEqual(exception.action, TripScheduleException.Action.SKIPPED)
+        self.assertIn(response.data["trip_number"], exception.reason)
+        self.assertEqual(exception.created_by_id, self.admin.id)
+        # And the series genuinely stops running that day.
+        self.assertNotIn(
+            self.tomorrow,
+            schedule_engine.occurrence_dates(self.schedule, self.tomorrow, self.tomorrow),
+        )
+
+    def test_displacing_leaves_an_audit_entry(self):
+        before = AuditLogEntry.objects.count()
+        self.as_user(self.admin).post(
+            "/api/trips/", self.one_off(self.tomorrow, displaceSchedules=True), format="json"
+        )
+        self.assertEqual(AuditLogEntry.objects.count(), before + 1)
+        entry = AuditLogEntry.objects.order_by("-timestamp").first()
+        self.assertIn("Recurring trip displaced", entry.transaction)
+        self.assertIn("Morning staff shuttle", entry.previous_value)
+
+    def test_displacing_cancels_a_plan_already_stamped_out(self):
+        """The date having been materialized or not is an implementation
+        detail — displacing must behave the same either way."""
+        trip = schedule_engine.materialize_one(self.schedule, self.tomorrow)
+        response = self.as_user(self.admin).post(
+            "/api/trips/", self.one_off(self.tomorrow, displaceSchedules=True), format="json"
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        trip.refresh_from_db()
+        self.assertEqual(trip.status, Trip.Status.CANCELLED)
+        self.assertIn(response.data["trip_number"], trip.cancel_reason)
+
+    def test_a_materialized_occurrence_is_refused_the_same_way_before_displacing(self):
+        schedule_engine.materialize_one(self.schedule, self.tomorrow)
+        response = self.as_user(self.admin).post(
+            "/api/trips/", self.one_off(self.tomorrow), format="json"
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Morning staff shuttle", str(response.data["detail"]))
+
+    def test_a_date_the_series_does_not_run_needs_no_displacing(self):
+        TripScheduleException.objects.create(
+            schedule=self.schedule, date=self.tomorrow,
+            action=TripScheduleException.Action.SKIPPED, reason="Public holiday",
+        )
+        response = self.as_user(self.admin).post(
+            "/api/trips/", self.one_off(self.tomorrow), format="json"
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def test_two_one_off_plans_still_collide_outright(self):
+        """Displacing is only ever about recurring commitments. Two people who
+        planned two different things are not ours to overrule, so the flag
+        does not help here."""
+        self.schedule.is_active = False
+        self.schedule.save(update_fields=["is_active"])
+        client = self.as_user(self.admin)
+        first = client.post("/api/trips/", self.one_off(self.tomorrow), format="json")
+        self.assertEqual(first.status_code, 201, first.data)
+        second = client.post(
+            "/api/trips/",
+            self.one_off(self.tomorrow, driverId=str(self.driver.id), displaceSchedules=True),
+            format="json",
+        )
+        self.assertEqual(second.status_code, 400)
+        self.assertIn("already has a planned trip", str(second.data))
+
+    def test_editing_a_plan_onto_a_recurring_date_is_refused_too(self):
+        client = self.as_user(self.admin)
+        free_day = self.today + timedelta(days=40)  # past the schedule's end date
+        trip_id = client.post("/api/trips/", self.one_off(free_day), format="json").data["id"]
+        response = client.patch(
+            f"/api/trips/{trip_id}/",
+            {"plannedOutTime": schedule_engine.local_datetime(self.tomorrow, dt_time(14, 0)).isoformat()},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Morning staff shuttle", str(response.data["detail"]))
+
+    def test_an_inactive_schedule_blocks_nothing(self):
+        self.schedule.is_active = False
+        self.schedule.save(update_fields=["is_active"])
+        response = self.as_user(self.admin).post(
+            "/api/trips/", self.one_off(self.tomorrow), format="json"
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def test_the_calendar_flags_an_occurrence_that_will_not_run(self):
+        """The defect this closes: the calendar used to show both the one-off
+        and the occurrence it had already displaced, promising a trip that
+        could never happen."""
+        self.as_user(self.admin).post(
+            "/api/trips/", self.one_off(self.tomorrow, displaceSchedules=False), format="json"
+        )
+        # Take the vehicle with a plan the series cannot see, the old way:
+        # a trip on a date the series runs, created directly.
+        Trip.objects.create(
+            vehicle=self.vehicle, driver=self.other_driver, purpose="Client visit",
+            destination="Karachi", requested_by="Sales", department="Sales",
+            status=Trip.Status.PLANNED,
+            planned_out_time=schedule_engine.local_datetime(self.tomorrow, dt_time(14, 0)),
+        )
+        response = self.as_user(self.admin).get(
+            "/api/trips/calendar/",
+            {"from": self.tomorrow.isoformat(), "to": self.tomorrow.isoformat()},
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        occurrence = next(
+            entry for entry in response.data["entries"] if entry["source"] == "schedule"
+        )
+        self.assertEqual(occurrence["blocked_by"], "vehicle")

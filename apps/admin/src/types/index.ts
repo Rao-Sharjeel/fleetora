@@ -207,6 +207,106 @@ export interface Trip {
   tripDurationStatus?: TripDurationStatus;
 }
 
+export type ScheduleFrequency = "daily" | "weekly" | "monthly";
+
+/** A trip that repeats — fixed route, driver, vehicle and time.
+ * Times are the company's wall clock ("08:00"), not instants: the backend
+ * combines them with each date in the fleet's own timezone. */
+export interface TripSchedule {
+  id: string;
+  name: string;
+  vehicleId: string;
+  vehicleRegistrationNumber: string;
+  driverId: string;
+  driverName: string;
+  purpose: string;
+  destination: string;
+  requestedBy: string;
+  department: string;
+  remarks?: string;
+  /** "HH:mm:ss" in the fleet's timezone. */
+  departureTime: string;
+  expectedReturnTime?: string | null;
+  frequency: ScheduleFrequency;
+  /** Monday=0 … Sunday=6, matching the backend's date.weekday(). */
+  weekdays: number[];
+  dayOfMonth?: number | null;
+  startDate: string;
+  endDate?: string | null;
+  isActive: boolean;
+  createdByName: string;
+  createdAt: string;
+  exceptions: TripScheduleException[];
+}
+
+export interface TripScheduleException {
+  id: string;
+  date: string;
+  /** "skipped" is somebody's decision; "conflict" is a date the series could
+   * not claim because the vehicle or driver was already committed. */
+  action: "skipped" | "conflict";
+  reason: string;
+  createdAt: string;
+}
+
+/** One thing on the calendar. `source` matters: a "trip" exists as a row and
+ * can be edited or cancelled; a "schedule" occurrence is still only a
+ * recurrence, and can only be skipped or pulled forward into a real trip. */
+export interface CalendarEntry {
+  source: "trip" | "schedule";
+  date: string;
+  trip: Trip | null;
+  scheduleId: string | null;
+  scheduleName: string;
+  /** Present on both kinds — the one time to show for this entry. */
+  departsAt: string | null;
+  /** "vehicle" or "driver" when this occurrence will NOT run, because that
+   * one is committed to a one-off trip the same day; "" when it will. The
+   * calendar must not promise a trip that can never happen. */
+  blockedBy: "" | "vehicle" | "driver";
+  returnsAt?: string | null;
+  vehicleId?: string;
+  vehicleRegistrationNumber?: string;
+  driverId?: string;
+  driverName?: string;
+  purpose?: string;
+  destination?: string;
+}
+
+/** The 400 body when a one-off plan wants a vehicle or driver a recurring
+ * trip already holds. The client turns this into the explicit "skip that date
+ * and plan this instead" action — see TripPlanSerializer. */
+export interface BlockingSchedule {
+  id: string;
+  name: string;
+  date: string;
+  which: "vehicle" | "driver";
+  departureTime: string;
+  /** Set when that occurrence had already been stamped out as a real trip. */
+  tripNumber: string;
+}
+
+export interface CalendarWindow {
+  from: string;
+  to: string;
+  entries: CalendarEntry[];
+}
+
+export interface SchedulePreviewOccurrence {
+  date: string;
+  departsAt: string;
+  /** Empty when the date is free; otherwise why it is not. */
+  conflict: string;
+}
+
+export interface SchedulePreview {
+  from: string;
+  to: string;
+  occurrences: SchedulePreviewOccurrence[];
+  total: number;
+  conflictCount: number;
+}
+
 export interface FuelEntry {
   id: string;
   vehicleId: string;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { AlertTriangle, CheckCircle2, DatabaseBackup, Loader2 } from "lucide-react";
 import { PageHeader } from "@/components/shared/page-header";
@@ -8,12 +8,14 @@ import { Button } from "@/components/ui/button";
 import { FormField } from "@/components/shared/form-field";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   useBackups,
   useSettings,
   useStartBackup,
   useUpdateKioskReleasePassword,
   useUpdateMaintenanceThresholds,
+  useUpdateTimezone,
 } from "@/features/settings/hooks";
 import { useMasterCollection } from "@/features/master-data/hooks";
 import { useCan, useIsAdmin } from "@/hooks/use-session";
@@ -103,10 +105,110 @@ export function SettingsPage() {
         </CardContent>
       </Card>
 
+      <FleetTimezoneCard />
       <MaintenanceThresholdsCard />
       <KioskDisconnectCard />
       <DatabaseBackupCard />
     </div>
+  );
+}
+
+/** The fleet's own clock. Recurring trips are stored as wall time ("08:00")
+ * and expanded in this zone, so a wrong value here moves every scheduled
+ * departure by whole hours — see backend fleet/schedules.py. */
+function FleetTimezoneCard() {
+  const { data: settings, isLoading } = useSettings();
+  const updateTz = useUpdateTimezone();
+  const canEdit = useCan()("settings.edit");
+  const [timezone, setTimezone] = useState("");
+
+  useEffect(() => {
+    if (settings) setTimezone(settings.timezone);
+  }, [settings]);
+
+  // Offered from the browser's own tz database rather than a hardcoded list,
+  // so it can never fall behind the zones the backend accepts.
+  const zones = useMemo(() => {
+    const supported = (Intl as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf;
+    const list = supported ? supported("timeZone") : [];
+    return list.length > 0 ? list : ["UTC", Intl.DateTimeFormat().resolvedOptions().timeZone];
+  }, []);
+
+  const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const localTime = useMemo(() => {
+    if (!timezone) return "";
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        timeZone: timezone,
+        hour: "2-digit",
+        minute: "2-digit",
+        weekday: "short",
+      }).format(new Date());
+    } catch {
+      return "";
+    }
+  }, [timezone]);
+
+  async function handleSave() {
+    try {
+      await updateTz.mutateAsync(timezone);
+      toast.success("Fleet timezone updated.");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update the timezone.");
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Fleet Timezone</CardTitle>
+        <CardDescription>
+          The clock recurring trips are written against. “Every weekday at 08:00” means 08:00 here.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        {isLoading ? (
+          <Skeleton className="h-9 w-72" />
+        ) : (
+          <>
+            <div className="grid gap-4 sm:max-w-md">
+              <FormField label="Timezone">
+                <Select value={timezone} onValueChange={setTimezone} disabled={!canEdit}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select timezone" />
+                  </SelectTrigger>
+                  <SelectContent className="max-h-72">
+                    {zones.map((zone) => (
+                      <SelectItem key={zone} value={zone}>
+                        {zone}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </FormField>
+            </div>
+            {localTime && (
+              <p className="text-sm text-muted-foreground">
+                It is currently <span className="font-tabular font-medium text-foreground">{localTime}</span> there.
+                {timezone !== browserZone && ` Your own device is on ${browserZone}.`}
+              </p>
+            )}
+            {canEdit && (
+              <div>
+                <Button
+                  onClick={handleSave}
+                  disabled={!timezone || timezone === settings?.timezone}
+                  loading={updateTz.isPending}
+                  loadingText="Saving…"
+                >
+                  Save Timezone
+                </Button>
+              </div>
+            )}
+          </>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 

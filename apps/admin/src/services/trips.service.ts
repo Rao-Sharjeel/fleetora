@@ -40,6 +40,10 @@ export interface TripPlanPayload {
   plannedOutTime: string;
   expectedReturn?: string;
   remarks?: string;
+  /** Only ever set after the user has been shown which recurring trip they
+   * are displacing and has confirmed. The backend refuses the clash outright
+   * without it, so this is never a quiet default. */
+  displaceSchedules?: boolean;
 }
 
 /** Authorizes a vehicle+driver combination ahead of the gate — the Transport

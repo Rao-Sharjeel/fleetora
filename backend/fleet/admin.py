@@ -1,12 +1,34 @@
 from django.contrib import admin
 
-from fleet.models import Driver, FuelEntry, Guard, OdometerRead, Trip, Vehicle
+from fleet.models import (
+    Driver,
+    FuelEntry,
+    Guard,
+    OdometerRead,
+    Trip,
+    TripSchedule,
+    TripScheduleException,
+    Vehicle,
+)
 
 admin.site.register(Vehicle)
 admin.site.register(Driver)
 admin.site.register(Guard)
 admin.site.register(Trip)
 admin.site.register(FuelEntry)
+
+
+@admin.register(TripSchedule)
+class TripScheduleAdmin(admin.ModelAdmin):
+    list_display = ("name", "vehicle", "driver", "frequency", "departure_time", "start_date", "end_date", "is_active")
+    list_filter = ("is_active", "frequency")
+    search_fields = ("name", "vehicle__registration_number", "driver__name", "destination")
+
+
+@admin.register(TripScheduleException)
+class TripScheduleExceptionAdmin(admin.ModelAdmin):
+    list_display = ("schedule", "date", "action", "reason")
+    list_filter = ("action",)
 
 
 @admin.register(OdometerRead)

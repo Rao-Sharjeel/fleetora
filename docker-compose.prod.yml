@@ -41,8 +41,14 @@ services:
     # public schema AND TENANT_APPS migrations to every existing tenant
     # schema in one pass — the correct one to run on every boot, not just
     # the first. Safe to run with zero tenants yet (first deploy).
+    # materialize_trip_schedules: this stack has no scheduler, and recurring
+    # trips need their plans stamped out each day. Running it on boot catches
+    # a horizon that fell behind during downtime; the host's cron keeps it up
+    # from then on (the gate also materializes today's occurrences on its own
+    # lookup, so a missed run is never a locked gate). Idempotent.
     command: >
       sh -c "python manage.py migrate_schemas --noinput &&
+             python manage.py materialize_trip_schedules &&
              gunicorn fleetora.wsgi:application --bind 0.0.0.0:8000 --workers 2
              --max-requests 500 --max-requests-jitter 50
              --capture-output --enable-stdio-inheritance

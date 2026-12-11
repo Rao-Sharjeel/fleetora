@@ -5,8 +5,26 @@ import uuid
 from django.utils import timezone
 from rest_framework import serializers
 
+from common.models import FleetSettings
 from common.serializers import Base64ImageField, SafePrimaryKeyRelatedField
-from fleet.models import Driver, FuelEntry, Guard, OdometerIssue, OdometerRead, Trip, Vehicle, VehiclePhoto
+from fleet.schedules import (
+    blocking_occurrences,
+    describe_blockers,
+    local_day_bounds,
+    today_local,
+)
+from fleet.models import (
+    Driver,
+    FuelEntry,
+    Guard,
+    OdometerIssue,
+    OdometerRead,
+    Trip,
+    TripSchedule,
+    TripScheduleException,
+    Vehicle,
+    VehiclePhoto,
+)
 from masterdata.models import GateMaster
 
 
@@ -309,10 +327,13 @@ class TripSerializer(serializers.ModelSerializer):
         return "normal"
 
     def get_effective_status(self, obj: Trip) -> str:
+        # Read in the company's timezone, matching the rule the gate applies
+        # (GateOutSerializer). Comparing UTC dates here would have shown a
+        # plan as expired while the gate still honoured it.
         if (
             obj.status == Trip.Status.PLANNED
             and obj.planned_out_time
-            and obj.planned_out_time.date() < timezone.localdate()
+            and obj.planned_out_time.astimezone(FleetSettings.tz()).date() < today_local()
         ):
             return "expired"
         return obj.status
@@ -377,6 +398,10 @@ class TripPlanSerializer(serializers.Serializer):
     planned_out_time = serializers.DateTimeField()
     expected_return = serializers.DateTimeField(required=False, allow_null=True)
     remarks = serializers.CharField(required=False, allow_blank=True, default="")
+    # Set only when the user has been shown which recurring trip they are
+    # about to displace and has said to go ahead anyway. Never a default:
+    # losing the Monday shuttle has to be a decision somebody made.
+    displace_schedules = serializers.BooleanField(required=False, default=False)
 
     def validate(self, attrs):
         editing = self.instance
@@ -403,7 +428,9 @@ class TripPlanSerializer(serializers.Serializer):
                 {"vehicle_id": f"{vehicle.registration_number} is blocked from exiting{reason}."}
             )
 
-        planned_date = planned_out_time.date()
+        # The company's calendar date for this departure — recurring
+        # occurrences are local dates, so the two must be read the same way.
+        planned_date = planned_out_time.astimezone(FleetSettings.tz()).date()
 
         vehicle_trips = Trip.objects.filter(vehicle=vehicle).exclude(
             status__in=(Trip.Status.COMPLETED, Trip.Status.CANCELLED)
@@ -417,18 +444,62 @@ class TripPlanSerializer(serializers.Serializer):
 
         if vehicle_trips.filter(status=Trip.Status.OPEN).exists():
             raise serializers.ValidationError({"vehicle_id": f"{vehicle.registration_number} is currently out."})
-        if vehicle_trips.filter(status=Trip.Status.PLANNED, planned_out_time__date=planned_date).exists():
+        if driver_trips.filter(status=Trip.Status.OPEN).exists():
+            raise serializers.ValidationError({"driver_id": f"{driver.name} is currently out on a trip."})
+
+        # Two one-off plans for the same vehicle still collide outright: two
+        # people decided two different things, and neither is ours to overrule.
+        # Trips belonging to a recurring series are excluded here and handled
+        # below, where they can be displaced deliberately.
+        #
+        # Compared as instants rather than with __date, which answers in
+        # settings.TIME_ZONE (UTC) and so disagrees with the company's own day
+        # for anything near midnight. See fleet.schedules.local_day_bounds.
+        day_start, day_end = local_day_bounds(planned_date)
+        same_day = {"planned_out_time__gte": day_start, "planned_out_time__lt": day_end}
+        if vehicle_trips.filter(
+            status=Trip.Status.PLANNED, schedule__isnull=True, **same_day
+        ).exists():
             raise serializers.ValidationError(
                 {"vehicle_id": f"{vehicle.registration_number} already has a planned trip that day."}
             )
-        if driver_trips.filter(status=Trip.Status.OPEN).exists():
-            raise serializers.ValidationError({"driver_id": f"{driver.name} is currently out on a trip."})
-        if driver_trips.filter(status=Trip.Status.PLANNED, planned_out_time__date=planned_date).exists():
+        if driver_trips.filter(status=Trip.Status.PLANNED, schedule__isnull=True, **same_day).exists():
             raise serializers.ValidationError({"driver_id": f"{driver.name} already has a planned trip that day."})
+
+        # A recurring commitment is refused by default, but refused *with the
+        # facts*: which series, which date, and whether it is the vehicle or
+        # the driver that is taken. The client turns that into one explicit
+        # "skip the shuttle that day and plan this instead" action, which comes
+        # back as displace_schedules. Before this check a one-off was simply
+        # accepted and the series lost that day with nobody told.
+        blockers = blocking_occurrences(
+            vehicle.id, driver.id, planned_date, exclude_trip_pk=editing.pk if editing else None
+        )
+        if blockers and not attrs.get("displace_schedules"):
+            raise serializers.ValidationError(
+                {
+                    "detail": describe_blockers(blockers),
+                    "blocking_schedules": [
+                        {
+                            "id": str(blocker.schedule.id),
+                            "name": blocker.schedule.name,
+                            "date": blocker.date,
+                            "which": blocker.which,
+                            "departure_time": blocker.schedule.departure_time,
+                            "trip_number": blocker.trip.trip_number if blocker.trip else "",
+                        }
+                        for blocker in blockers
+                    ],
+                }
+            )
 
         attrs["vehicle"] = vehicle
         attrs["driver"] = driver
+        # The view applies these inside the same transaction as the trip, so a
+        # series is never skipped for a trip that then failed to save.
+        attrs["_blockers"] = blockers
         return attrs
+
 
 
 class GateOutSerializer(serializers.Serializer):
@@ -467,10 +538,19 @@ class GateOutSerializer(serializers.Serializer):
                 f"{vehicle.registration_number} is already outside. Gate-Out is blocked."
             )
 
-        today = timezone.localdate()
+        # The company's today, as instants — the same reading TripViewSet's
+        # for_vehicle lookup uses, so the gate's "is this authorized?" answer
+        # and this confirmation can never disagree for a departure near
+        # midnight. See fleet.schedules.local_day_bounds.
+        day_start, day_end = local_day_bounds(today_local())
         trip = (
             Trip.objects.select_for_update()
-            .filter(vehicle=vehicle, status=Trip.Status.PLANNED, planned_out_time__date=today)
+            .filter(
+                vehicle=vehicle,
+                status=Trip.Status.PLANNED,
+                planned_out_time__gte=day_start,
+                planned_out_time__lt=day_end,
+            )
             .order_by("planned_out_time")
             .first()
         )
@@ -755,3 +835,131 @@ class OdometerReadSerializer(serializers.ModelSerializer):
             return None
         request = self.context.get("request")
         return request.build_absolute_uri(obj.photo.url) if request else obj.photo.url
+
+
+class TripScheduleExceptionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TripScheduleException
+        fields = ["id", "date", "action", "reason", "created_at"]
+        read_only_fields = ["id", "created_at"]
+
+
+class TripScheduleSerializer(serializers.ModelSerializer):
+    """The recurring trip template — read and write.
+
+    Unlike one-off planning (TripPlanSerializer), the double-booking rule
+    cannot be settled here: a schedule covers many dates, and whether each one
+    is free is a question about dates that have no rows yet. So this validates
+    the *pattern* only, and the per-date answer comes from
+    fleet.schedules.conflicts_for — surfaced to the user as a dry-run preview
+    before they save, and recorded as a CONFLICT exception for any date
+    materialization later cannot claim.
+    """
+
+    # Named *_id so the wire shape is vehicleId/driverId, the same as every
+    # other write in this API (see TripPlanSerializer).
+    vehicle_id = SafePrimaryKeyRelatedField(source="vehicle", queryset=Vehicle.objects.all())
+    driver_id = SafePrimaryKeyRelatedField(source="driver", queryset=Driver.objects.all())
+    vehicle_registration_number = serializers.SerializerMethodField()
+    driver_name = serializers.SerializerMethodField()
+    created_by_name = serializers.SerializerMethodField()
+    exceptions = TripScheduleExceptionSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = TripSchedule
+        fields = [
+            "id",
+            "name",
+            "vehicle_id",
+            "vehicle_registration_number",
+            "driver_id",
+            "driver_name",
+            "purpose",
+            "destination",
+            "requested_by",
+            "department",
+            "remarks",
+            "departure_time",
+            "expected_return_time",
+            "frequency",
+            "weekdays",
+            "day_of_month",
+            "start_date",
+            "end_date",
+            "is_active",
+            "created_by_name",
+            "created_at",
+            "exceptions",
+        ]
+        read_only_fields = ["id", "created_by_name", "created_at", "exceptions"]
+
+    def get_vehicle_registration_number(self, obj: TripSchedule) -> str:
+        return obj.vehicle.registration_number
+
+    def get_driver_name(self, obj: TripSchedule) -> str:
+        return obj.driver.name
+
+    def get_created_by_name(self, obj: TripSchedule) -> str:
+        return obj.created_by.name if obj.created_by_id else ""
+
+    def validate_weekdays(self, value):
+        if not isinstance(value, list) or any(not isinstance(day, int) or not 0 <= day <= 6 for day in value):
+            raise serializers.ValidationError("Expected a list of weekday numbers, Monday=0 through Sunday=6.")
+        return sorted(set(value))
+
+    def validate(self, attrs):
+        def field(name):
+            if name in attrs:
+                return attrs[name]
+            return getattr(self.instance, name, None)
+
+        frequency = field("frequency")
+        if frequency == TripSchedule.Frequency.WEEKLY and not field("weekdays"):
+            raise serializers.ValidationError({"weekdays": "Pick at least one day of the week."})
+        if frequency == TripSchedule.Frequency.MONTHLY and not field("day_of_month"):
+            raise serializers.ValidationError({"day_of_month": "Pick a day of the month."})
+        if frequency == TripSchedule.Frequency.MONTHLY and not 1 <= (field("day_of_month") or 0) <= 31:
+            raise serializers.ValidationError({"day_of_month": "Use a day between 1 and 31."})
+
+        start_date, end_date = field("start_date"), field("end_date")
+        if start_date and end_date and end_date < start_date:
+            raise serializers.ValidationError({"end_date": "The end date cannot be before the start date."})
+
+        vehicle = field("vehicle")
+        if vehicle is not None and not vehicle.allowed_to_exit:
+            reason = f" ({vehicle.allowed_to_exit_reason})" if vehicle.allowed_to_exit_reason else ""
+            raise serializers.ValidationError(
+                {"vehicle_id": f"{vehicle.registration_number} is blocked from exiting{reason}."}
+            )
+        return attrs
+
+
+class TripSchedulePreviewSerializer(serializers.Serializer):
+    """Input for the dry run: the same pattern fields, unsaved, plus the window
+    to expand. Lets the form show exactly which dates it is about to claim —
+    and which it cannot — before anything is written."""
+
+    vehicle_id = SafePrimaryKeyRelatedField(source="vehicle", queryset=Vehicle.objects.all())
+    driver_id = SafePrimaryKeyRelatedField(source="driver", queryset=Driver.objects.all())
+    departure_time = serializers.TimeField()
+    expected_return_time = serializers.TimeField(required=False, allow_null=True)
+    frequency = serializers.ChoiceField(choices=TripSchedule.Frequency.choices)
+    weekdays = serializers.ListField(child=serializers.IntegerField(min_value=0, max_value=6), required=False)
+    day_of_month = serializers.IntegerField(min_value=1, max_value=31, required=False, allow_null=True)
+    start_date = serializers.DateField()
+    end_date = serializers.DateField(required=False, allow_null=True)
+    # Set when previewing an edit, so the schedule being changed is not
+    # reported as conflicting with itself on every single date.
+    schedule_id = serializers.UUIDField(required=False, allow_null=True)
+    days = serializers.IntegerField(min_value=1, max_value=120, required=False, default=60)
+
+
+class MaterializeOccurrenceSerializer(serializers.Serializer):
+    """Pulls one future occurrence forward into a real, editable trip."""
+
+    date = serializers.DateField()
+
+
+class SkipOccurrenceSerializer(serializers.Serializer):
+    date = serializers.DateField()
+    reason = serializers.CharField(required=False, allow_blank=True, default="")

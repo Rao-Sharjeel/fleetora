@@ -16,6 +16,7 @@ import { buildDailySeries, buildStatusBreakdown } from "@/features/dashboard/lib
 import { ActivityTrendChart } from "@/features/dashboard/components/activity-trend-chart";
 import { FuelSpendChart } from "@/features/dashboard/components/fuel-spend-chart";
 import { FleetStatusChart } from "@/features/dashboard/components/fleet-status-chart";
+import { TripCalendarCard } from "@/features/dashboard/components/trip-calendar-card";
 
 const STATUS_ORDER = [
   { key: "available", label: "Available" },
@@ -69,6 +70,10 @@ export function DashboardPage() {
         <KpiCard label="Tyre Alerts" value={alerts.filter((a) => a.type === "tyre").length} icon={CircleDot} tone="warning" onClick={() => navigate("/alerts")} />
         <KpiCard label="Document Alerts" value={alerts.filter((a) => a.type === "document").length} icon={FileWarning} tone="destructive" onClick={() => navigate("/alerts")} />
       </div>
+
+      {/* Directly under the KPIs: the week ahead is the first thing an owner
+          asks about after the headline numbers. */}
+      <TripCalendarCard />
 
       <Card>
         <CardHeader className="flex-row items-start justify-between gap-3 pb-2">

@@ -10,10 +10,12 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { usePlanTrip, useUpdateTripPlan } from "@/features/trips/hooks";
+import { ApiError } from "@/lib/api-client";
 import { useVehicles } from "@/features/vehicles/hooks";
 import { useDrivers } from "@/features/drivers/hooks";
 import { useMasterCollection } from "@/features/master-data/hooks";
-import type { Trip } from "@/types";
+import type { TripPlanPayload } from "@/services/trips.service";
+import type { BlockingSchedule, Trip } from "@/types";
 
 const schema = z.object({
   vehicleId: z.string().min(1, "Required"),
@@ -84,23 +86,65 @@ export function TripPlanDialog({ mode, trip }: TripPlanDialogProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  /** The recurring trips this plan would displace, when the backend has
+   * refused it for that reason. Reading them out of the 400 body rather than
+   * re-deriving them client-side keeps one answer to "what is in the way". */
+  function blockingSchedules(err: unknown): BlockingSchedule[] {
+    if (!(err instanceof ApiError) || err.status !== 400) return [];
+    const body = err.body as { blockingSchedules?: BlockingSchedule[] } | null;
+    return body?.blockingSchedules ?? [];
+  }
+
+  async function save(payload: TripPlanPayload, displaceSchedules: boolean) {
+    const body = displaceSchedules ? { ...payload, displaceSchedules: true } : payload;
+    if (mode === "edit" && trip) {
+      await updateTripPlan.mutateAsync({ id: trip.id, patch: body });
+      toast.success(`${trip.tripNumber} updated.`);
+    } else {
+      const created = await planTrip.mutateAsync(body);
+      toast.success(`${created.tripNumber} planned.`);
+    }
+    setOpen(false);
+  }
+
   async function onSubmit(values: FormValues) {
-    const payload = {
+    const payload: TripPlanPayload = {
       ...values,
       plannedOutTime: new Date(values.plannedOutTime).toISOString(),
       expectedReturn: values.expectedReturn ? new Date(values.expectedReturn).toISOString() : undefined,
     };
     try {
-      if (mode === "edit" && trip) {
-        await updateTripPlan.mutateAsync({ id: trip.id, patch: payload });
-        toast.success(`${trip.tripNumber} updated.`);
-      } else {
-        const created = await planTrip.mutateAsync(payload);
-        toast.success(`${created.tripNumber} planned.`);
-      }
-      setOpen(false);
+      await save(payload, false);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save the plan.");
+      const blockers = blockingSchedules(err);
+      if (blockers.length === 0) {
+        toast.error(err instanceof Error ? err.message : "Failed to save the plan.");
+        return;
+      }
+
+      // Refused because a recurring trip holds the vehicle or driver. The
+      // displacement is offered as one deliberate step, naming what gets
+      // skipped — never applied silently, which is what used to happen.
+      const detail = blockers
+        .map(
+          (blocker) =>
+            `• “${blocker.name}” (the ${blocker.which}, ${blocker.departureTime.slice(0, 5)})` +
+            (blocker.tripNumber ? ` — already planned as ${blocker.tripNumber}` : ""),
+        )
+        .join("\n");
+      const confirmed = window.confirm(
+        `This clashes with a recurring trip:\n\n${detail}\n\n` +
+          `Skip ${blockers.length === 1 ? "that date" : "those dates"} on the ` +
+          `${blockers.length === 1 ? "series" : "series involved"} and plan this trip instead?\n\n` +
+          `The rest of the ${blockers.length === 1 ? "series" : "series"} keeps running, and the skip is recorded against your name.`,
+      );
+      if (!confirmed) return;
+
+      try {
+        await save(payload, true);
+      } catch (retryErr) {
+        toast.error(retryErr instanceof Error ? retryErr.message : "Failed to save the plan.");
+      }
     }
   }
 

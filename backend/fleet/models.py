@@ -210,6 +210,98 @@ def delete_vehicle_photo_file(sender, instance, **kwargs):
         instance.image.delete(save=False)
 
 
+class TripSchedule(models.Model):
+    """A trip that repeats: fixed route, fixed driver, fixed vehicle, fixed
+    time. The template a recurring plan is stamped out from.
+
+    Deliberately a mirror of the fields TripPlanSerializer writes, because an
+    occurrence is a straight copy of this row onto one date — nothing about a
+    materialized trip is decided anywhere else, so the calendar and the gate
+    can never disagree about what was authorized.
+
+    Times are *wall clock* in the company's own timezone (FleetSettings.tz()),
+    not UTC: "the 08:00 shuttle" stays the 08:00 shuttle across a DST boundary,
+    which a stored UTC offset would not. See fleet/schedules.py, which is the
+    only place these fields are turned into real datetimes.
+    """
+
+    class Frequency(models.TextChoices):
+        DAILY = "daily"
+        WEEKLY = "weekly"
+        MONTHLY = "monthly"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=120)
+    vehicle = models.ForeignKey(Vehicle, on_delete=models.PROTECT, related_name="trip_schedules")
+    driver = models.ForeignKey(Driver, on_delete=models.PROTECT, related_name="trip_schedules")
+    purpose = models.CharField(max_length=120)
+    destination = models.CharField(max_length=120)
+    requested_by = models.CharField(max_length=120)
+    department = models.CharField(max_length=120)
+    remarks = models.TextField(blank=True, default="")
+
+    departure_time = models.TimeField()
+    expected_return_time = models.TimeField(null=True, blank=True)
+
+    frequency = models.CharField(max_length=10, choices=Frequency.choices, default=Frequency.WEEKLY)
+    # Python's weekday numbering (Monday=0 ... Sunday=6), to match
+    # date.weekday() so expansion needs no translation layer. Only read when
+    # frequency=WEEKLY.
+    weekdays = models.JSONField(default=list, blank=True)
+    # Only read when frequency=MONTHLY. A schedule set to 31 simply has no
+    # occurrence in a month that short — see fleet/schedules.py.
+    day_of_month = models.PositiveSmallIntegerField(null=True, blank=True)
+
+    start_date = models.DateField()
+    # Null means open-ended: it runs until somebody deactivates it.
+    end_date = models.DateField(null=True, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class TripScheduleException(models.Model):
+    """One date a schedule does not run as written.
+
+    SKIPPED is a decision ("public holiday", or the vehicle is in the workshop
+    that week). CONFLICT is the record of materialization finding that date
+    already taken — kept rather than silently dropped, because "why did the
+    Tuesday shuttle not appear?" is otherwise unanswerable.
+    """
+
+    class Action(models.TextChoices):
+        SKIPPED = "skipped"
+        CONFLICT = "conflict"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    schedule = models.ForeignKey(TripSchedule, on_delete=models.CASCADE, related_name="exceptions")
+    date = models.DateField()
+    action = models.CharField(max_length=10, choices=Action.choices, default=Action.SKIPPED)
+    reason = models.CharField(max_length=255, blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["schedule", "date"], name="unique_schedule_exception_date"),
+        ]
+        ordering = ["date"]
+
+    def __str__(self) -> str:
+        return f"{self.schedule_id} {self.date} {self.action}"
+
+
 class Trip(models.Model):
     class Status(models.TextChoices):
         PLANNED = "planned"
@@ -267,6 +359,27 @@ class Trip(models.Model):
     kiosk_device = models.ForeignKey(
         "accounts.KioskDevice", null=True, blank=True, on_delete=models.SET_NULL, related_name="trips"
     )
+    # Set when this trip was stamped out of a recurring schedule rather than
+    # planned one-off. SET_NULL, not CASCADE: deleting the template must never
+    # take real movement history with it.
+    schedule = models.ForeignKey(
+        TripSchedule, null=True, blank=True, on_delete=models.SET_NULL, related_name="trips"
+    )
+    # Which occurrence of that schedule this is — the local calendar date, not
+    # a timestamp, because that is the identity a recurrence has. Paired with
+    # the unique constraint below, this is what makes materialization
+    # idempotent: it can run from the gate, from cron and from a user action
+    # at once and still produce exactly one trip per date.
+    occurrence_date = models.DateField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["schedule", "occurrence_date"],
+                condition=models.Q(schedule__isnull=False),
+                name="unique_trip_per_schedule_occurrence",
+            ),
+        ]
 
     def save(self, *args, **kwargs):
         if not self.trip_number:

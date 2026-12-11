@@ -8,6 +8,7 @@ import {
   LogIn,
   MapPinned,
   Route,
+  CalendarDays,
   Fuel,
   Camera,
   Gauge,
@@ -34,6 +35,11 @@ export interface NavItem {
   icon: LucideIcon;
   /** What unlocks the screen: a permission codename, or ADMIN_ONLY. */
   permission: PermissionCode;
+  /** Highlight this item only on an exact path match. Needed where another
+   * nav item sits underneath this one's path (/trips vs /trips/calendar) —
+   * NavLink would otherwise mark both active. Sub-routes that are *not* nav
+   * items of their own (/vehicles/:id) still want the default. */
+  end?: boolean;
 }
 
 export const NAV_ITEMS: NavItem[] = [
@@ -43,7 +49,8 @@ export const NAV_ITEMS: NavItem[] = [
   { label: "Security Guards", path: "/guards", icon: ShieldAlert, permission: "guards.view" },
   { label: "Requisitions", path: "/requisitions", icon: ClipboardList, permission: "requisitions.view" },
   { label: "Vehicles Outside", path: "/vehicles-outside", icon: MapPinned, permission: "trips.view" },
-  { label: "Trip Register", path: "/trips", icon: Route, permission: "trips.view" },
+  { label: "Trip Register", path: "/trips", icon: Route, permission: "trips.view", end: true },
+  { label: "Trip Calendar", path: "/trips/calendar", icon: CalendarDays, permission: "trips.view" },
   { label: "Fix Odo Readings", path: "/odometer-issues", icon: Gauge, permission: "odometer_issues.view" },
   { label: "Odo Reading Photos", path: "/odometer-reads", icon: Camera, permission: "odometer_issues.view" },
   { label: "Fuel", path: "/fuel", icon: Fuel, permission: "fuel.view" },

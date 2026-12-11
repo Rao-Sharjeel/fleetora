@@ -1,6 +1,7 @@
 import base64
 import binascii
 import uuid
+from zoneinfo import available_timezones
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.base import ContentFile
@@ -21,10 +22,24 @@ class FleetSettingsSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = FleetSettings
-        fields = ["due_soon_km", "urgent_km", "kiosk_release_password", "kiosk_release_password_set"]
+        fields = [
+            "due_soon_km",
+            "urgent_km",
+            "timezone",
+            "kiosk_release_password",
+            "kiosk_release_password_set",
+        ]
 
     def get_kiosk_release_password_set(self, obj: FleetSettings) -> bool:
         return bool(obj.kiosk_release_password)
+
+    def validate_timezone(self, value: str) -> str:
+        """Checked here as well as on the model, so a bad name comes back as a
+        400 on the field the user typed in rather than a 500 from deep inside
+        schedule expansion."""
+        if value not in available_timezones():
+            raise serializers.ValidationError(f"“{value}” is not a known timezone name.")
+        return value
 
     def validate_kiosk_release_password(self, value: str) -> str:
         # Short enough to type on a phone at a gate, long enough not to be

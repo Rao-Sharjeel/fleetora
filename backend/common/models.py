@@ -1,5 +1,16 @@
+from zoneinfo import ZoneInfo, available_timezones
+
 from django.contrib.auth.hashers import check_password, make_password
+from django.core.exceptions import ValidationError
 from django.db import models, transaction
+
+
+def validate_timezone(value: str) -> None:
+    """Rejects anything ZoneInfo can't resolve, at the model layer rather than
+    only in the serializer: a bad value here would raise deep inside schedule
+    expansion, on a code path no request is looking at."""
+    if value not in available_timezones():
+        raise ValidationError(f"{value!r} is not a known IANA timezone name.")
 
 
 class FleetSettings(models.Model):
@@ -19,6 +30,19 @@ class FleetSettings(models.Model):
     # password must not read as "no password required".
     kiosk_release_password = models.CharField(max_length=128, blank=True, default="")
 
+    # Which timezone this company's clock-times mean. A recurring trip is
+    # written down in wall-clock terms ("every weekday at 08:00"), and
+    # settings.TIME_ZONE is UTC for the whole deployment — it says nothing
+    # about where any one tenant operates. Without this, expanding a schedule
+    # in UTC would depart a shuttle five hours early in Karachi and drift by
+    # an hour across any DST boundary. See fleet/schedules.py.
+    timezone = models.CharField(
+        max_length=64,
+        default="UTC",
+        validators=[validate_timezone],
+        help_text="IANA name, e.g. Asia/Karachi. Used to expand recurring trip schedules.",
+    )
+
     def save(self, *args, **kwargs):
         self.pk = 1
         super().save(*args, **kwargs)
@@ -27,6 +51,15 @@ class FleetSettings(models.Model):
     def load(cls) -> "FleetSettings":
         obj, _ = cls.objects.get_or_create(pk=1)
         return obj
+
+    @classmethod
+    def tz(cls) -> ZoneInfo:
+        """This tenant's timezone, falling back to UTC rather than raising if
+        the stored name is one this host's tzdata doesn't carry."""
+        try:
+            return ZoneInfo(cls.load().timezone)
+        except Exception:  # noqa: BLE001 - an unresolvable name must not break a read
+            return ZoneInfo("UTC")
 
     def set_kiosk_release_password(self, raw: str) -> None:
         """Stores the password a kiosk must present to unpair itself. An empty

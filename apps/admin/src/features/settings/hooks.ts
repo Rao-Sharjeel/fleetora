@@ -4,6 +4,7 @@ import {
   getSettings,
   updateKioskReleasePassword,
   updateMaintenanceThresholds,
+  updateTimezone,
   type MaintenanceThresholds,
 } from "@/services/settings.service";
 
@@ -16,6 +17,20 @@ export function useUpdateMaintenanceThresholds() {
   return useMutation({
     mutationFn: (patch: Partial<MaintenanceThresholds>) => updateMaintenanceThresholds(patch),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["settings"] }),
+  });
+}
+
+export function useUpdateTimezone() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (timezone: string) => updateTimezone(timezone),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+      // Every recurring occurrence's departure time is computed in this zone,
+      // so the calendar is stale the moment it changes.
+      queryClient.invalidateQueries({ queryKey: ["trips"] });
+      queryClient.invalidateQueries({ queryKey: ["trip-schedules"] });
+    },
   });
 }
 
