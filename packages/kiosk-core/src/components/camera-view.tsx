@@ -131,6 +131,10 @@ interface CameraViewProps {
  * kiosk tablet's CPU running full-frame QR decode every tick. */
 const QR_SCAN_INTERVAL_MS = 300;
 
+/** The empty live readout: six slots, the length of a typical cluster, shown
+ *  from the moment the screen opens so the number has somewhere to arrive. */
+const EMPTY_SLOTS = "— — — — — —";
+
 /**
  * Low-res default streams (some Android WebViews land on ~640x480) make both
  * the QR decoder and the odometer OCR miss far more often than a phone's own
@@ -180,6 +184,21 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
   /** The stream was acquired but no frames are arriving — a black preview. */
   const [stalled, setStalled] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  /**
+   * Which reader the odometer screen is offering.
+   *
+   * Two modes rather than two buttons under one preview, because they want
+   * opposite things from the operator. The live reader wants the phone held
+   * on the digits until frames agree, and answers in tens of milliseconds
+   * from the guide-box crop. The photo reader wants one steady shot, then
+   * spends a focus wait, a still and several crop variants on it — seconds,
+   * but with agreement across variants behind the answer. Mixing them put a
+   * slow button under a fast readout and made neither obvious.
+   *
+   * The switch also stops the live pass: it competes for the same CPU the
+   * heavy read needs, and a phone running both does the slow one slower.
+   */
+  const [odoMode, setOdoMode] = useState<"live" | "photo">("live");
 
   const track = () => streamRef.current?.getVideoTracks()[0] ?? null;
 
@@ -461,7 +480,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
    * guide box the guard can see — the same rectangle the capture crops to — so
    * the live number and the recorded one are answers about the same pixels.
    */
-  const live = useLiveOdometer(videoRef, guideRect, variant === "odometer" && !error);
+  const live = useLiveOdometer(videoRef, guideRect, variant === "odometer" && odoMode === "live" && !error);
 
   function stopStream() {
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -815,48 +834,54 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
           </div>
         )}
 
-        {variant === "odometer" && (
-          // The live number, above the box it was read from.
+        {variant === "odometer" && odoMode === "live" && (
+          // The live readout, above the box it is read from.
+          //
+          // The slots are always on screen, blank until digits land in them.
+          // An empty space says the feature is missing or broken; six dashes
+          // say the reader is running and has nothing yet, and they also show
+          // the operator where the number will appear and roughly how long it
+          // is meant to be. The only thing dashes must not do is masquerade as
+          // a reading, which is why they are dim and grey.
           //
           // Green only once several frames agree. A single pass disagrees with
           // itself constantly on a handheld preview, and showing each frame's
           // answer raw is both unreadable and misleading — an operator who
-          // glances at the wrong moment has no way to know. So "settling"
-          // appears in amber first, which is a different and much better
-          // understood state than a row of dashes claiming nothing is read.
-          <div className="pointer-events-none absolute inset-x-0 top-3 flex flex-col items-center gap-1.5">
-            {live.value ? (
-              <>
-                <span className="rounded-xl bg-emerald-950/85 px-4 py-1.5 text-3xl font-bold tabular-nums tracking-wider text-emerald-300">
-                  {live.value.display}
-                </span>
-                <span className="rounded-full bg-black/70 px-3 py-0.5 text-[0.7rem] text-white">
-                  {live.value.agree}/{live.value.of} frames agree · {(live.value.confidence * 100).toFixed(0)}%
-                  {live.value.movedByHand ? " · point moved by hand" : ""}
-                </span>
-              </>
-            ) : live.settling ? (
-              <>
-                <span className="rounded-xl bg-black/70 px-4 py-1.5 text-3xl font-bold tabular-nums tracking-wider text-amber-300/80">
-                  {live.settling.display}
-                </span>
-                <span className="rounded-full bg-black/70 px-3 py-0.5 text-[0.7rem] text-white">
-                  settling — {live.settling.agree} of {live.settling.needed} frames
-                </span>
-              </>
-            ) : (
-              <span className="rounded-full bg-black/70 px-3 py-1 text-xs text-white">
-                {live.state === "failed"
-                  ? "Live reading unavailable — capture still works"
-                  : live.state === "loading" || live.state === "starting"
-                    ? "Starting the reader…"
-                    : "Fit the odometer digits inside the box"}
-              </span>
-            )}
+          // glances at the wrong moment has no way to know. So the candidate
+          // appears in amber first, labelled as settling.
+          // top-14 rather than top-3: the mode switch and the torch sit on that
+          // first row, and a six-slot readout is wide enough to run under both.
+          <div className="pointer-events-none absolute inset-x-0 top-14 flex flex-col items-center gap-1.5">
+            <span
+              className={`rounded-xl px-4 py-1.5 text-3xl font-bold tabular-nums tracking-[0.2em] ${
+                live.value
+                  ? "bg-emerald-950/85 text-emerald-300"
+                  : live.settling
+                    ? "bg-black/70 text-amber-300/80"
+                    : "bg-black/70 text-white/35"
+              }`}
+            >
+              {live.value ? live.value.display : live.settling ? live.settling.display : EMPTY_SLOTS}
+            </span>
+            <span className="rounded-full bg-black/70 px-3 py-0.5 text-[0.7rem] text-white">
+              {live.value
+                ? `${live.value.agree}/${live.value.of} frames agree · ${(live.value.confidence * 100).toFixed(0)}%${
+                    live.value.movedByHand ? " · point moved by hand" : ""
+                  }`
+                : live.settling
+                  ? `settling — ${live.settling.agree} of ${live.settling.needed} frames`
+                  : live.state === "failed"
+                    ? "Live reading unavailable — switch to photo"
+                    : live.state === "no box"
+                      ? "The guide box has no size — reload this page"
+                      : live.state === "loading" || live.state === "starting"
+                        ? "Starting the reader…"
+                        : "Fit the odometer digits inside the box"}
+            </span>
           </div>
         )}
 
-        {variant === "odometer" && live.value && (
+        {variant === "odometer" && odoMode === "live" && live.value && (
           // The point, and a way out of a wrong number.
           //
           // Which drum the point sits before is the one part of a reading that
@@ -905,6 +930,22 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
             style={{ left: focusPoint.left, top: focusPoint.top, animationIterationCount: 1 }}
             onAnimationEnd={() => setFocusPoint(null)}
           />
+        )}
+
+        {variant === "odometer" && (
+          // The way between the two readers, where it can be seen before
+          // either has failed. Phrased as the destination rather than the
+          // current state: a guard reading it mid-shift should not have to
+          // work out whether the label names where they are or where the
+          // button goes.
+          <button
+            type="button"
+            onClick={() => setOdoMode(odoMode === "live" ? "photo" : "live")}
+            disabled={capturing}
+            className="absolute left-3 top-3 rounded-full bg-black/65 px-3 py-2 text-xs font-semibold text-white backdrop-blur active:scale-95 disabled:opacity-50"
+          >
+            {odoMode === "live" ? "Use photo mode" : "Use live mode"}
+          </button>
         )}
 
         <button
@@ -1041,44 +1082,39 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
       </div>
       {variant === "odometer" ? (
         /**
-         * The live reading first, and processing as the way out of it.
+         * One button, naming what this mode does.
          *
-         * The order is the point. Reading the digits live costs one recogniser
-         * pass on the guide-box crop and answers in tens of milliseconds,
-         * while the processing path waits for autofocus, takes a burst and a
-         * still, and runs crop variants until they agree — seconds, at a
-         * barrier, with a vehicle behind. So the live number is offered as the
-         * answer whenever it has settled, and the heavier path is a button
-         * rather than the only route.
+         * In live mode it records the number already on screen: no focus
+         * wait, no burst, no second read — the answer is in hand, and the
+         * frame is kept as evidence of the cluster it came from. It stays
+         * visible and disabled until frames agree, because a button that
+         * appears only once a number settles gives the operator nothing to
+         * aim at and no reason to keep holding the phone still.
          *
-         * Both buttons stay available either way. A guard who does not believe
-         * the live number must not have to clear it before taking a
-         * photograph, and a guard whose phone cannot settle on one needs the
-         * photograph to be the obvious thing to press.
+         * In photo mode it takes the picture and reads the guide box out of
+         * it with the on-device model — the slower path, and the one that
+         * survives a cluster the live reader cannot hold.
          */
         <div className="mx-auto flex w-full shrink-0 flex-col items-center gap-2 px-4">
-          {live.value && (
-            <button
-              type="button"
-              onClick={commitLive}
-              disabled={capturing || blurred !== null}
-              className="w-full rounded-xl bg-kiosk-accent px-5 py-3.5 text-base font-semibold text-white active:scale-95 disabled:opacity-60"
-            >
-              Use {live.value.display}
-            </button>
-          )}
           <button
             type="button"
-            onClick={capture}
-            disabled={capturing || blurred !== null}
-            className={
-              live.value
-                ? "text-xs font-medium text-kiosk-muted underline underline-offset-4 disabled:opacity-60"
-                : "w-full rounded-xl border border-kiosk-border bg-kiosk-panel px-5 py-3.5 text-base font-semibold text-kiosk-text active:scale-95 disabled:opacity-60"
-            }
+            onClick={odoMode === "live" ? commitLive : capture}
+            disabled={capturing || blurred !== null || (odoMode === "live" && !live.value)}
+            className="w-full rounded-xl bg-kiosk-accent px-5 py-3.5 text-base font-semibold text-white active:scale-95 disabled:opacity-50"
           >
-            {capturing ? "Processing…" : live.value ? "Read it from a photo instead" : "Read it from a photo"}
+            {odoMode === "live"
+              ? live.value
+                ? `Record ${live.value.display}`
+                : "Record"
+              : capturing
+                ? "Processing…"
+                : "Capture and read"}
           </button>
+          <span className="text-[0.7rem] text-kiosk-muted">
+            {odoMode === "live"
+              ? "Reading as you aim — nothing is sent until you record"
+              : "Takes a photo and reads only what is inside the box"}
+          </span>
         </div>
       ) : (
         <button

@@ -130,15 +130,15 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
       <KioskShell onBack={onClose}>
         <h1 className="text-lg font-semibold">Odometer reader test</h1>
         <p className="text-sm text-kiosk-muted">
-          Photograph any odometer. Nothing is saved and no vehicle is touched — this only reports what the camera
-          captured and what the reader made of it.
+          Aim at any odometer. Nothing is saved and no vehicle is touched. It opens on the live reader; switch to
+          photo mode to test the slower path that takes a picture and reads the guide box out of it.
         </p>
         {/* blurGate off: a frame the flows would reject is the main thing
             worth looking at here. The verdict is reported beside the photo
             instead of standing between you and it. */}
         <CameraView
           variant="odometer"
-          hint="Zoom so the digits fill the box, then capture"
+          hint="Zoom so the digits fill the box"
           onCapture={handleCapture}
           blurGate={false}
         />

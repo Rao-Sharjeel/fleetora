@@ -226,7 +226,7 @@ export function CaptureOdometerPage() {
           Reading odometer…
         </div>
       ) : (
-        <CameraView variant="odometer" hint="Zoom so the digits fill the box, then capture" onCapture={handleCapture} />
+        <CameraView variant="odometer" hint="Zoom so the digits fill the box" onCapture={handleCapture} />
       )}
       {!busy && (blocked || odometerAttempts >= ODOMETER_ATTEMPT_LIMIT) && (
         <button
