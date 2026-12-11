@@ -15,6 +15,8 @@ export function ConfirmSavePage() {
   const odometerGuess = useEntrySession((s) => s.odometerGuess);
   const odometerIssuePhoto = useEntrySession((s) => s.odometerIssuePhoto);
   const odometerAttempts = useEntrySession((s) => s.odometerAttempts);
+  const odometerLiveMs = useEntrySession((s) => s.odometerLiveMs);
+  const odometerPhotoReads = useEntrySession((s) => s.odometerPhotoReads);
   const returnCondition = useEntrySession((s) => s.returnCondition);
   const remarks = useEntrySession((s) => s.remarks);
   const setTrip = useEntrySession((s) => s.setTrip);
@@ -34,7 +36,12 @@ export function ConfirmSavePage() {
         // Either a reading or a photo goes up, never both: an unreadable
         // odometer is recorded as absent and resolved by an admin.
         ...(odometerIssuePhoto
-          ? { odometerIssuePhoto, odometerIssueAttempts: odometerAttempts }
+          ? {
+              odometerIssuePhoto,
+              odometerIssueAttempts: odometerAttempts,
+              odometerIssueLiveSeconds: Math.round(odometerLiveMs / 1000),
+              odometerIssuePhotoReads: odometerPhotoReads,
+            }
           : { odometerIn: Number(odometerGuess) }),
         returnCondition,
         remarks,

@@ -3,12 +3,16 @@ import { useFuelSession } from "@/state/fuel-session";
 
 export function ReportOdometerPage() {
   const attempts = useFuelSession((s) => s.odometerAttempts);
+  const liveMs = useFuelSession((s) => s.odometerLiveMs);
+  const photoReads = useFuelSession((s) => s.odometerPhotoReads);
   const setOdometerIssuePhoto = useFuelSession((s) => s.setOdometerIssuePhoto);
   const setStep = useFuelSession((s) => s.setStep);
 
   return (
     <ReportOdometerScreen
       attempts={attempts}
+      liveSeconds={Math.round(liveMs / 1000)}
+      photoReads={photoReads}
       onBack={() => setStep("CAPTURE_ODOMETER")}
       onSubmit={(photo) => {
         setOdometerIssuePhoto(photo);

@@ -9,6 +9,8 @@ export function ConfirmSavePage() {
   const odometerGuess = useFuelSession((s) => s.odometerGuess);
   const odometerIssuePhoto = useFuelSession((s) => s.odometerIssuePhoto);
   const odometerAttempts = useFuelSession((s) => s.odometerAttempts);
+  const odometerLiveMs = useFuelSession((s) => s.odometerLiveMs);
+  const odometerPhotoReads = useFuelSession((s) => s.odometerPhotoReads);
   const details = useFuelSession((s) => s.details);
   const setEntry = useFuelSession((s) => s.setEntry);
   const reset = useFuelSession((s) => s.reset);
@@ -30,7 +32,12 @@ export function ConfirmSavePage() {
         // Either a reading or a photo goes up, never both: an unreadable
         // odometer is recorded as absent and resolved by an admin.
         ...(odometerIssuePhoto
-          ? { odometerIssuePhoto, odometerIssueAttempts: odometerAttempts }
+          ? {
+              odometerIssuePhoto,
+              odometerIssueAttempts: odometerAttempts,
+              odometerIssueLiveSeconds: Math.round(odometerLiveMs / 1000),
+              odometerIssuePhotoReads: odometerPhotoReads,
+            }
           : { odometer: Number(odometerGuess) }),
         fuelType: "petrol",
         litres: Number(details.litres),

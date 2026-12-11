@@ -46,6 +46,12 @@ interface ExitSessionState {
   /** Reads attempted on this vehicle. After ODOMETER_ATTEMPT_LIMIT the guard
    * is offered the "can't read it" route rather than retrying forever. */
   odometerAttempts: number;
+  /** Milliseconds the live reader actually ran, and photo reads taken, across
+   *  every visit to the capture screen this session. Reported with an
+   *  odometer issue so an administrator can tell a cluster the live reader
+   *  cannot hold from one that defeats the model itself. */
+  odometerLiveMs: number;
+  odometerPhotoReads: number;
   /** Photo of an unreadable odometer, sent in place of a reading. */
   odometerIssuePhoto?: string;
   trip?: Trip;
@@ -59,6 +65,7 @@ interface ExitSessionState {
   setDriverMismatch: (driver: Driver) => void;
   setOdometerCapture: (photo: string, odometerGuess: string, confident: boolean, uncertain?: number[]) => void;
   countOdometerAttempt: () => void;
+  addOdometerUsage: (usage: { liveMs: number; photoReads: number }) => void;
   setOdometerIssuePhoto: (photo: string) => void;
   setTrip: (trip: Trip) => void;
   setError: (message: string | undefined) => void;
@@ -76,6 +83,8 @@ export const useExitSession = create<ExitSessionState>((set) => ({
   odometerConfident: true,
   odometerUncertain: [],
   odometerAttempts: 0,
+  odometerLiveMs: 0,
+  odometerPhotoReads: 0,
 
   setStep: (step) => set({ step }),
   setGuard: (guard) => set({ guard, guardCapturedAt: new Date().toISOString(), step: "GUARD_IDENTIFIED" }),
@@ -86,6 +95,13 @@ export const useExitSession = create<ExitSessionState>((set) => ({
   setOdometerCapture: (odometerPhoto, odometerGuess, odometerConfident, odometerUncertain = []) =>
     set({ odometerPhoto, odometerGuess, odometerConfident, odometerUncertain }),
   countOdometerAttempt: () => set((s) => ({ odometerAttempts: s.odometerAttempts + 1 })),
+  // Increments, because CameraView unmounts and remounts around every read
+  // and so cannot hold a running total itself.
+  addOdometerUsage: ({ liveMs, photoReads }) =>
+    set((s) => ({
+      odometerLiveMs: s.odometerLiveMs + liveMs,
+      odometerPhotoReads: s.odometerPhotoReads + photoReads,
+    })),
   setOdometerIssuePhoto: (odometerIssuePhoto) => set({ odometerIssuePhoto }),
   setTrip: (trip) => set({ trip, step: "RECORD_SAVED" }),
   setError: (error) => set({ error }),
@@ -104,6 +120,8 @@ export const useExitSession = create<ExitSessionState>((set) => ({
       odometerConfident: true,
   odometerUncertain: [],
       odometerAttempts: 0,
+      odometerLiveMs: 0,
+      odometerPhotoReads: 0,
       odometerIssuePhoto: undefined,
       trip: undefined,
       error: undefined,

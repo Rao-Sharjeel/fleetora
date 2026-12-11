@@ -104,6 +104,20 @@ interface CameraViewProps {
   /** "frame" = dashed box for scanning a card/QR; "photo" = plain rounded
    * viewfinder; "odometer" = full-cluster capture for the OCR to search. */
   variant?: "frame" | "photo" | "odometer";
+  /**
+   * Reports how the odometer screen was used, in increments, so the caller can
+   * accumulate across the mounts and unmounts a read cycle causes.
+   *
+   * `liveMs` counts only the time the live reader was both selected and
+   * actually running: the model download is not the operator trying, and
+   * counting it would make every first report look like a cluster nobody
+   * could read. `photoReads` counts captures taken in photo mode.
+   *
+   * This exists for the issue report. "Four attempts" used to be the whole
+   * story; with two readers it is not, and an administrator holding a photo
+   * needs to know whether the live reader was given forty seconds or four.
+   */
+  onUsage?: (usage: { liveMs: number; photoReads: number }) => void;
   hint?: string;
   /**
    * When set, polls the live video feed for a QR code instead of waiting for a
@@ -161,7 +175,14 @@ interface FocusPoint {
 }
 
 
-export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blurGate = true }: CameraViewProps) {
+export function CameraView({
+  onCapture,
+  variant = "photo",
+  hint,
+  onDetectQr,
+  blurGate = true,
+  onUsage,
+}: CameraViewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -482,6 +503,32 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
    */
   const live = useLiveOdometer(videoRef, guideRect, variant === "odometer" && odoMode === "live" && !error);
 
+  /** Live-reader milliseconds not yet handed to the caller. */
+  const liveMsRef = useRef(0);
+  const onUsageRef = useRef(onUsage);
+  onUsageRef.current = onUsage;
+
+  // Accumulates while the live reader is both chosen and running. Re-running
+  // on every change of either means the clock stops for a switch to photo
+  // mode, for a model still downloading, and for a guide box with no size.
+  useEffect(() => {
+    if (variant !== "odometer" || odoMode !== "live" || live.status !== "ready") return;
+    const from = performance.now();
+    return () => {
+      liveMsRef.current += performance.now() - from;
+    };
+  }, [variant, odoMode, live.status]);
+
+  const flushUsage = useCallback((photoReads: number) => {
+    const liveMs = Math.round(liveMsRef.current);
+    liveMsRef.current = 0;
+    if (liveMs > 0 || photoReads > 0) onUsageRef.current?.({ liveMs, photoReads });
+  }, []);
+
+  // Declared after the accumulator so that on unmount React runs that
+  // cleanup — which banks the final stretch — before this one spends it.
+  useEffect(() => () => flushUsage(0), [flushUsage]);
+
   function stopStream() {
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
@@ -735,6 +782,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
     canvas.getContext("2d")?.drawImage(video, 0, 0);
     stillCoverageRef.current = null;
     const guide = guideRect();
+    flushUsage(0);
     stopStream();
     onCapture(canvas, toStoredJpeg(canvas), {
       region: guide,
@@ -760,6 +808,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
     try {
       const videoTrack = track();
       if (variant === "odometer") {
+        flushUsage(1);
         await captureOdometer(video, videoTrack);
         return;
       }

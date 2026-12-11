@@ -201,6 +201,8 @@ class VehicleViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
                     stage=OdometerIssue.Stage.GATE_IN,
                     photo=data["odometer_issue_photo"],
                     attempts=data.get("odometer_issue_attempts", 0),
+                    live_seconds=data.get("odometer_issue_live_seconds", 0),
+                    photo_reads=data.get("odometer_issue_photo_reads", 0),
                     raised_by=trip.guard,
                 )
                 vehicle.save(update_fields=["status"])
@@ -391,6 +393,8 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
                     stage=OdometerIssue.Stage.GATE_OUT,
                     photo=data["odometer_issue_photo"],
                     attempts=data.get("odometer_issue_attempts", 0),
+                    live_seconds=data.get("odometer_issue_live_seconds", 0),
+                    photo_reads=data.get("odometer_issue_photo_reads", 0),
                     raised_by_id=data.get("guard_id"),
                 )
                 vehicle.save(update_fields=["status"])

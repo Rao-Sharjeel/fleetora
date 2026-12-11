@@ -130,6 +130,35 @@ function IssueCard({ issue }: { issue: OdometerIssue }) {
           {issue.raisedByName && <span>Reported by {issue.raisedByName}</span>}
         </div>
 
+        {/* What the guard actually did before reporting.
+            The gate phone offers two readers, and which of them was
+            struggling changes what this issue means. Minutes on the live
+            reader with no photo read is a cluster it cannot hold — a
+            reflective lens, a dim backlight, digits too small to resolve at
+            that standoff. Several photo reads and seconds of live is a
+            cluster that defeats the model itself. Neither is visible in a
+            scan count, and the photo alone does not show how hard the number
+            was to get. Reported as "not recorded" rather than as zero for
+            issues raised before this was collected, because a real zero — a
+            guard who looked at the cluster and reported it straight away —
+            is now something worth seeing. */}
+        <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted-foreground">
+          {issue.liveSeconds || issue.photoReads ? (
+            <>
+              <span>
+                Live reader: {issue.liveSeconds >= 60
+                  ? `${Math.floor(issue.liveSeconds / 60)}m ${issue.liveSeconds % 60}s`
+                  : `${issue.liveSeconds}s`}
+              </span>
+              <span>
+                Photo reader: {issue.photoReads === 0 ? "not used" : `${issue.photoReads} read(s)`}
+              </span>
+            </>
+          ) : (
+            <span>Reader use not recorded for this issue.</span>
+          )}
+        </div>
+
         {issue.status === "pending" ? (
           <div className="flex flex-col gap-1">
             <div className="flex items-end gap-2">

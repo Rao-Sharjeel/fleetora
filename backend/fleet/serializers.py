@@ -452,6 +452,9 @@ class GateOutSerializer(serializers.Serializer):
     odometer_out = serializers.IntegerField(min_value=0, required=False, allow_null=True)
     odometer_issue_photo = Base64ImageField(required=False, allow_null=True)
     odometer_issue_attempts = serializers.IntegerField(min_value=0, required=False, default=0)
+    # What the guard did before giving up. See OdometerIssue.live_seconds.
+    odometer_issue_live_seconds = serializers.IntegerField(min_value=0, required=False, default=0)
+    odometer_issue_photo_reads = serializers.IntegerField(min_value=0, required=False, default=0)
 
     def validate(self, attrs):
         try:
@@ -512,6 +515,9 @@ class GateInSerializer(serializers.Serializer):
     odometer_in = serializers.IntegerField(min_value=0, required=False, allow_null=True)
     odometer_issue_photo = Base64ImageField(required=False, allow_null=True)
     odometer_issue_attempts = serializers.IntegerField(min_value=0, required=False, default=0)
+    # What the guard did before giving up. See OdometerIssue.live_seconds.
+    odometer_issue_live_seconds = serializers.IntegerField(min_value=0, required=False, default=0)
+    odometer_issue_photo_reads = serializers.IntegerField(min_value=0, required=False, default=0)
     return_condition = serializers.ChoiceField(choices=Trip.ReturnCondition.choices)
     remarks = serializers.CharField(required=False, allow_blank=True, default="")
 
@@ -540,6 +546,9 @@ class GateInSerializer(serializers.Serializer):
 class FuelEntrySerializer(serializers.ModelSerializer):
     odometer_issue_photo = Base64ImageField(required=False, allow_null=True, write_only=True)
     odometer_issue_attempts = serializers.IntegerField(min_value=0, required=False, default=0, write_only=True)
+    # What the guard did before giving up. See OdometerIssue.live_seconds.
+    odometer_issue_live_seconds = serializers.IntegerField(min_value=0, required=False, default=0, write_only=True)
+    odometer_issue_photo_reads = serializers.IntegerField(min_value=0, required=False, default=0, write_only=True)
 
     vehicle_id = SafePrimaryKeyRelatedField(source="vehicle", queryset=Vehicle.objects.all())
     driver_id = SafePrimaryKeyRelatedField(source="driver", queryset=Driver.objects.all())
@@ -562,6 +571,8 @@ class FuelEntrySerializer(serializers.ModelSerializer):
             "full_tank",
             "odometer_issue_photo",
             "odometer_issue_attempts",
+            "odometer_issue_live_seconds",
+            "odometer_issue_photo_reads",
         ]
         # total is derived server-side from litres x rate, never accepted from a client.
         read_only_fields = ["id", "total"]
@@ -584,6 +595,8 @@ class FuelEntrySerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         photo = validated_data.pop("odometer_issue_photo", None)
         attempts = validated_data.pop("odometer_issue_attempts", 0)
+        live_seconds = validated_data.pop("odometer_issue_live_seconds", 0)
+        photo_reads = validated_data.pop("odometer_issue_photo_reads", 0)
         entry = super().create(validated_data)
         if photo is not None:
             # Same contract as the gate flows: the reading stays empty and an
@@ -594,6 +607,8 @@ class FuelEntrySerializer(serializers.ModelSerializer):
                 stage=OdometerIssue.Stage.FUEL,
                 photo=photo,
                 attempts=attempts,
+                live_seconds=live_seconds,
+                photo_reads=photo_reads,
             )
         return entry
 
@@ -619,6 +634,8 @@ class OdometerIssueSerializer(serializers.ModelSerializer):
             "stage",
             "photo_url",
             "attempts",
+            "live_seconds",
+            "photo_reads",
             "raised_by_name",
             "raised_at",
             "status",

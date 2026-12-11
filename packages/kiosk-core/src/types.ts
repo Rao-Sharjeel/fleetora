@@ -53,6 +53,12 @@ export interface GateOutPayload {
   odometerOut?: number;
   odometerIssuePhoto?: string;
   odometerIssueAttempts?: number;
+  /** Seconds the live reader ran, and photo reads taken, before the guard
+   *  reported the odometer. Recorded with the issue: an administrator holding
+   *  the photo needs to know which reader was struggling, and "attempts"
+   *  alone stopped describing that when the live reader arrived. */
+  odometerIssueLiveSeconds?: number;
+  odometerIssuePhotoReads?: number;
 }
 
 export type TripStatus = "planned" | "open" | "completed" | "cancelled";
@@ -96,6 +102,12 @@ export interface GateInPayload {
   odometerIn?: number;
   odometerIssuePhoto?: string;
   odometerIssueAttempts?: number;
+  /** Seconds the live reader ran, and photo reads taken, before the guard
+   *  reported the odometer. Recorded with the issue: an administrator holding
+   *  the photo needs to know which reader was struggling, and "attempts"
+   *  alone stopped describing that when the live reader arrived. */
+  odometerIssueLiveSeconds?: number;
+  odometerIssuePhotoReads?: number;
   returnCondition: ReturnCondition;
   remarks?: string;
 }
@@ -108,6 +120,12 @@ export interface CreateFuelEntryPayload {
   odometer?: number;
   odometerIssuePhoto?: string;
   odometerIssueAttempts?: number;
+  /** Seconds the live reader ran, and photo reads taken, before the guard
+   *  reported the odometer. Recorded with the issue: an administrator holding
+   *  the photo needs to know which reader was struggling, and "attempts"
+   *  alone stopped describing that when the live reader arrived. */
+  odometerIssueLiveSeconds?: number;
+  odometerIssuePhotoReads?: number;
   fuelType: "petrol" | "diesel" | "other";
   litres: number;
   ratePerLitre: number;

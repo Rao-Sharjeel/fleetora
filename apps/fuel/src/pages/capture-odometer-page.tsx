@@ -29,6 +29,7 @@ export function CaptureOdometerPage() {
   const setStep = useFuelSession((s) => s.setStep);
   const odometerAttempts = useFuelSession((s) => s.odometerAttempts);
   const countOdometerAttempt = useFuelSession((s) => s.countOdometerAttempt);
+  const addOdometerUsage = useFuelSession((s) => s.addOdometerUsage);
   const vehicle = useFuelSession((s) => s.vehicle);
   const guard = useFuelSession((s) => s.guard);
   const [busy, setBusy] = useState(false);
@@ -226,15 +227,38 @@ export function CaptureOdometerPage() {
           Reading odometer…
         </div>
       ) : (
-        <CameraView variant="odometer" hint="Zoom so the digits fill the box" onCapture={handleCapture} />
+        <CameraView
+          variant="odometer"
+          hint="Zoom so the digits fill the box"
+          onCapture={handleCapture}
+          onUsage={addOdometerUsage}
+        />
       )}
-      {!busy && (blocked || odometerAttempts >= ODOMETER_ATTEMPT_LIMIT) && (
+      {/* Open from the first moment, not after a quota of failures.
+          Retrying is now cheap — the live reader costs a few seconds and the
+          photo reader can be run as often as the guard likes — so there is no
+          longer a reason to ration the way out. The old limit of two assumed
+          the only route to a reading was a capture that took seconds; it
+          ended up holding a guard at a barrier in front of a cluster they
+          could already see was unreadable, spending attempts to earn
+          permission to say so. How hard they tried is recorded with the
+          report instead, which is what the number was ever for.
+
+          Emphasised once the reader has actually failed, so it stays a quiet
+          option while things are going well and becomes the obvious one when
+          they are not. `blocked` is a read that was clean but went backwards:
+          retaking cannot fix that, and the report is the only real route. */}
+      {!busy && (
         <button
           type="button"
           onClick={() => setStep("REPORT_ODOMETER")}
-          className="rounded-xl border border-kiosk-warning/50 bg-kiosk-warning/10 px-4 py-3 text-sm font-medium text-kiosk-warning"
+          className={
+            blocked || odometerAttempts >= ODOMETER_ATTEMPT_LIMIT
+              ? "rounded-xl border border-kiosk-warning/50 bg-kiosk-warning/10 px-4 py-3 text-sm font-medium text-kiosk-warning"
+              : "rounded-xl border border-kiosk-border px-4 py-3 text-sm font-medium text-kiosk-muted"
+          }
         >
-          Can't read this odometer? Report it
+          Can&apos;t read this odometer? Report it
         </button>
       )}
       {import.meta.env.DEV && (

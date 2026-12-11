@@ -87,6 +87,12 @@ export interface OdometerIssue {
   photoUrl?: string | null;
   /** Reads attempted at the gate before the guard gave up. */
   attempts: number;
+  /** Seconds the live reader ran, and photo reads taken, before the report.
+   *  The two separate a cluster the live reader cannot hold — reflective
+   *  lens, dim backlight, digits too small — from one that defeats the model
+   *  itself, which "attempts" alone cannot. */
+  liveSeconds: number;
+  photoReads: number;
   raisedByName?: string | null;
   raisedAt: string;
   status: "pending" | "resolved";

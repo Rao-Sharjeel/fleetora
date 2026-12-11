@@ -11,6 +11,8 @@ export function ConfirmSavePage() {
   const odometerGuess = useExitSession((s) => s.odometerGuess);
   const odometerIssuePhoto = useExitSession((s) => s.odometerIssuePhoto);
   const odometerAttempts = useExitSession((s) => s.odometerAttempts);
+  const odometerLiveMs = useExitSession((s) => s.odometerLiveMs);
+  const odometerPhotoReads = useExitSession((s) => s.odometerPhotoReads);
   const setTrip = useExitSession((s) => s.setTrip);
   const reset = useExitSession((s) => s.reset);
   const [busy, setBusy] = useState(false);
@@ -33,7 +35,12 @@ export function ConfirmSavePage() {
         // Either a reading or a photo goes up, never both: an unreadable
         // odometer is recorded as absent and resolved by an admin.
         ...(odometerIssuePhoto
-          ? { odometerIssuePhoto, odometerIssueAttempts: odometerAttempts }
+          ? {
+              odometerIssuePhoto,
+              odometerIssueAttempts: odometerAttempts,
+              odometerIssueLiveSeconds: Math.round(odometerLiveMs / 1000),
+              odometerIssuePhotoReads: odometerPhotoReads,
+            }
           : { odometerOut: Number(odometerGuess) }),
       });
       setTrip(trip);

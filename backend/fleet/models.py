@@ -308,6 +308,18 @@ class OdometerIssue(models.Model):
     # How many reads the guard tried before giving up — useful for spotting a
     # cluster that always fails, or a device with a bad camera.
     attempts = models.PositiveSmallIntegerField(default=0)
+    # What the guard actually did before reporting, which `attempts` alone no
+    # longer describes. The gate phone now offers two readers: a live one that
+    # reads the preview continuously and costs nothing to keep trying, and a
+    # photo one that takes a still and runs the heavy read. A report filed
+    # after forty seconds of live aiming and no photo is a cluster the live
+    # reader cannot hold — bad lighting, a reflective lens, digits too small.
+    # One filed after four photo reads and two seconds of live is a cluster
+    # that defeats the model itself. Those want different answers from an
+    # administrator, and without these two numbers they arrive looking
+    # identical.
+    live_seconds = models.PositiveIntegerField(default=0)
+    photo_reads = models.PositiveSmallIntegerField(default=0)
     raised_by = models.ForeignKey(Guard, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     raised_at = models.DateTimeField(auto_now_add=True)
 
