@@ -326,10 +326,14 @@ worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       status.state === "ready" ? `ready in ${(status.ms! / 1000).toFixed(1)}s` : status.state;
     log(
       status.state === "loading"
-        ? "loading the recogniser model…"
-        : status.state === "ready"
-          ? `recogniser ready in ${(status.ms! / 1000).toFixed(1)}s`
-          : `RECOGNISER FAILED TO LOAD: ${status.error}`,
+        ? status.total
+          ? `downloading the recogniser model… ${Math.round(((status.loaded ?? 0) / status.total) * 100)}%`
+          : "downloading the recogniser model…"
+        : status.state === "preparing"
+          ? "model downloaded — instantiating and compiling…"
+          : status.state === "ready"
+            ? `recogniser ready in ${(status.ms! / 1000).toFixed(1)}s`
+            : `RECOGNISER FAILED TO LOAD: ${status.error}`,
     );
     return;
   }

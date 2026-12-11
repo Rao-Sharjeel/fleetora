@@ -33,6 +33,13 @@ const PASS_TIMEOUT_MS = 20_000;
  *  not changed. Often enough to look live, rarely enough not to matter. */
 const COUNTER_REFRESH_MS = 600;
 
+/** After this long without the recogniser becoming usable, the screen stops
+ *  saying "starting" and starts saying "use photo mode". The download is
+ *  11 MB and the compile is seconds on a gate phone, so this is generous —
+ *  but an operator at a barrier needs a deadline after which they are told to
+ *  do something else rather than left watching a word that never changes. */
+const START_DEADLINE_MS = 40_000;
+
 export interface LiveOdometerReading {
   /** The whole-number digits the frames agreed on. */
   reading: string;
@@ -47,14 +54,34 @@ export interface LiveOdometerReading {
   movedByHand: boolean;
 }
 
+/** Where the recogniser is on its way to being usable. */
+export type LiveStatus =
+  | "starting"
+  | "downloading"
+  | "preparing"
+  | "ready"
+  | "failed"
+  /** Still not usable past the deadline — treated as failed on screen, kept
+   *  apart here because it may yet arrive and a diagnostics page should not
+   *  report a load that is still running as a load that errored. */
+  | "slow"
+  /** The guide box has no area: a layout problem, not a reader one. */
+  | "no box";
+
 export interface LiveOdometer {
   /** The settled reading, or null when nothing has earned the display. */
   value: LiveOdometerReading | null;
   /** The leading candidate while it is still short of agreement, so the UI can
    *  say "settling" instead of implying nothing is being read. */
   settling: { display: string; agree: number; needed: number } | null;
-  /** "starting" | "loading" | "ready in 0.4s" | "failed". */
+  /** "starting" | "loading" | "ready in 0.4s" | "failed" — the long form, for
+   *  the diagnostics screens. */
   state: string;
+  /** The same thing the UI can branch on without parsing a sentence. */
+  status: LiveStatus;
+  /** Fraction of the model downloaded, 0-1, or null when the size is unknown
+   *  or the download is done. */
+  progress: number | null;
   /** Median milliseconds per pass, for the diagnostics screens. */
   ms: number;
   /** Throw away the readout and start again. */
@@ -89,6 +116,8 @@ export function useLiveOdometer(
   const sentAtRef = useRef(0);
   const pointRef = useRef<number | null>(null);
   const timingsRef = useRef<number[]>([]);
+  /** The "it should have started by now" timer. */
+  const deadlineRef = useRef<number | undefined>(undefined);
   /**
    * What was last put on screen, so an unchanged readout does not re-render.
    *
@@ -107,6 +136,11 @@ export function useLiveOdometer(
   boxRectRef.current = boxRect;
 
   const [state, setState] = useState("starting");
+  const [status, setStatus] = useState<LiveStatus>("starting");
+  const [progress, setProgress] = useState<number | null>(null);
+  /** The worker's own progress, separate from the layout-level "no box" so
+   *  neither overwrites the other. */
+  const statusRef = useRef<LiveStatus>("starting");
   const [value, setValue] = useState<LiveOdometerReading | null>(null);
   const [settling, setSettling] = useState<LiveOdometer["settling"]>(null);
   const [ms, setMs] = useState(0);
@@ -146,14 +180,26 @@ export function useLiveOdometer(
       workerRef.current = null;
       stabiliserRef.current.reset();
       busyRef.current = false;
+      window.clearTimeout(deadlineRef.current);
       setValue(null);
       setSettling(null);
       setState("off");
+      setStatus("starting");
+      setProgress(null);
       return;
     }
 
     const worker = createLiveOdometerWorker();
     workerRef.current = worker;
+    statusRef.current = "starting";
+    setStatus("starting");
+    setProgress(null);
+    deadlineRef.current = window.setTimeout(() => {
+      if (statusRef.current !== "ready") {
+        statusRef.current = "slow";
+        setStatus("slow");
+      }
+    }, START_DEADLINE_MS);
     let frame = 0;
     let seq = 0;
     let stopped = false;
@@ -165,12 +211,31 @@ export function useLiveOdometer(
 
     worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
       if (event.data.kind === "status") {
-        const status = event.data;
+        const update = event.data;
+        const pct =
+          update.state === "loading" && update.total
+            ? Math.min(1, (update.loaded ?? 0) / update.total)
+            : null;
+        setProgress(pct);
+        statusRef.current =
+          update.state === "loading"
+            ? "downloading"
+            : update.state === "preparing"
+              ? "preparing"
+              : update.state === "ready"
+                ? "ready"
+                : "failed";
+        if (statusRef.current === "ready") window.clearTimeout(deadlineRef.current);
         readyRef.current =
-          status.state === "ready" ? `ready in ${((status.ms ?? 0) / 1000).toFixed(1)}s` : status.state;
+          update.state === "ready"
+            ? `ready in ${((update.ms ?? 0) / 1000).toFixed(1)}s`
+            : update.state === "loading" && pct !== null
+              ? `loading ${Math.round(pct * 100)}%`
+              : update.state;
         if (stateRef.current !== "no box") {
           stateRef.current = readyRef.current;
           setState(readyRef.current);
+          setStatus(statusRef.current);
         }
         return;
       }
@@ -187,7 +252,13 @@ export function useLiveOdometer(
     // A module worker that fails to load fires this and never a message.
     // Unhandled it is silent, and silence here looks exactly like a reader
     // that cannot read.
-    worker.onerror = () => { finish(); setState("failed"); };
+    worker.onerror = () => {
+      finish();
+      window.clearTimeout(deadlineRef.current);
+      statusRef.current = "failed";
+      setState("failed");
+      setStatus("failed");
+    };
     worker.onmessageerror = () => { finish(); };
 
     const pump = () => {
@@ -212,12 +283,14 @@ export function useLiveOdometer(
         if (stateRef.current !== "no box") {
           stateRef.current = "no box";
           setState("no box");
+          setStatus("no box");
         }
         return;
       }
       if (stateRef.current === "no box") {
         stateRef.current = "";
         setState(readyRef.current);
+        setStatus(statusRef.current);
       }
 
       busyRef.current = true;
@@ -243,6 +316,7 @@ export function useLiveOdometer(
 
     return () => {
       stopped = true;
+      window.clearTimeout(deadlineRef.current);
       cancelAnimationFrame(frame);
       worker.terminate();
       workerRef.current = null;
@@ -271,5 +345,5 @@ export function useLiveOdometer(
     publish(true);
   }, [publish]);
 
-  return { value, settling, state, ms, reset, movePoint, clearPoint };
+  return { value, settling, state, status, progress, ms, reset, movePoint, clearPoint };
 }

@@ -891,13 +891,19 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
                   }${live.value.display.includes(".") ? " · tenths not recorded" : ""}`
                 : live.settling
                   ? `settling — ${live.settling.agree} of ${live.settling.needed} frames`
-                  : live.state === "failed"
-                    ? "Live reading unavailable — switch to photo"
-                    : live.state === "no box"
+                  : live.status === "failed" || live.status === "slow"
+                    ? "Live reader didn't start — use photo mode"
+                    : live.status === "no box"
                       ? "The guide box has no size — reload this page"
-                      : live.state === "loading" || live.state === "starting"
-                        ? "Starting the reader…"
-                        : "Fit the odometer digits inside the box"}
+                      : live.status === "downloading"
+                        ? live.progress === null
+                          ? "Downloading the reader…"
+                          : `Downloading the reader… ${Math.round(live.progress * 100)}%`
+                        : live.status === "preparing"
+                          ? "Preparing the reader…"
+                          : live.status === "starting"
+                            ? "Starting the reader…"
+                            : "Fit the odometer digits inside the box"}
             </span>
           </div>
         )}
@@ -963,7 +969,15 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
             type="button"
             onClick={() => setOdoMode(odoMode === "live" ? "photo" : "live")}
             disabled={capturing}
-            className="absolute left-3 top-3 rounded-full bg-black/65 px-3 py-2 text-xs font-semibold text-white backdrop-blur active:scale-95 disabled:opacity-50"
+            className={`absolute left-3 top-3 rounded-full px-3 py-2 text-xs font-semibold text-white backdrop-blur active:scale-95 disabled:opacity-50 ${
+              // The way out, lit up once the live reader has said it is not
+              // coming. A disabled Record button over a dead readout is a
+              // screen with nothing to press, and the operator has a vehicle
+              // waiting.
+              odoMode === "live" && (live.status === "failed" || live.status === "slow")
+                ? "bg-kiosk-accent"
+                : "bg-black/65"
+            }`}
           >
             {odoMode === "live" ? "Use photo mode" : "Use live mode"}
           </button>

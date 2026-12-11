@@ -46,7 +46,14 @@ export interface ReadRequest {
  */
 export interface StatusResponse {
   kind: "status";
-  state: "loading" | "ready" | "failed";
+  /** "loading" is the download, "preparing" is instantiate-and-compile, which
+   *  on a phone is the longer half and sends no bytes while it runs. */
+  state: "loading" | "preparing" | "ready" | "failed";
+  /** Bytes in and bytes expected, while state is "loading". A hang at the
+   *  same byte count is a network problem; a hang in "preparing" is the
+   *  phone, and the two want different answers from whoever is holding it. */
+  loaded?: number;
+  total?: number;
   /** How long the model took to become usable. */
   ms?: number;
   error?: string;
@@ -75,6 +82,12 @@ export interface ReadResponse {
 
 export type WorkerMessage = ReadResponse | StatusResponse;
 
+const MODEL_URL = "/ocr/ppocr-rec.onnx";
+
+/** Progress is posted at most this often, in bytes, so a fast connection does
+ *  not spend the main thread's time re-rendering a percentage. */
+const PROGRESS_STEP = 512 * 1024;
+
 let session: Promise<ort.InferenceSession> | null = null;
 
 function post(message: WorkerMessage): void {
@@ -90,10 +103,15 @@ function getSession(): Promise<ort.InferenceSession> {
     // frame rate without that header change.
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.wasmPaths = { wasm: wasmUrl };
-    session = ort.InferenceSession.create("/ocr/ppocr-rec.onnx", {
-      executionProviders: ["wasm"],
-      graphOptimizationLevel: "all",
-    }).then(
+    session = fetchModel()
+      .then((bytes) => {
+        post({ kind: "status", state: "preparing" });
+        return ort.InferenceSession.create(bytes, {
+          executionProviders: ["wasm"],
+          graphOptimizationLevel: "all",
+        });
+      })
+      .then(
       (s) => {
         post({ kind: "status", state: "ready", ms: performance.now() - started });
         return s;
@@ -106,6 +124,46 @@ function getSession(): Promise<ort.InferenceSession> {
     );
   }
   return session;
+}
+
+/**
+ * Downloads the model by hand, so the wait can be reported.
+ *
+ * InferenceSession.create takes a URL and will fetch it itself, which is less
+ * code and tells nobody anything: an 11 MB model on gate wifi behind a service
+ * worker that may also be re-precaching it leaves the screen saying "starting"
+ * for minutes, and a phone that has quietly run out of memory looks exactly
+ * the same. Reading the body in chunks turns that into a number that either
+ * moves or does not, which is the difference between "wait" and "this is not
+ * going to work, use photo mode".
+ */
+async function fetchModel(): Promise<Uint8Array> {
+  const response = await fetch(MODEL_URL);
+  if (!response.ok) throw new Error(`${MODEL_URL} answered ${response.status}`);
+  const total = Number(response.headers.get("content-length") ?? 0) || undefined;
+  if (!response.body) return new Uint8Array(await response.arrayBuffer());
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  let announced = 0;
+  post({ kind: "status", state: "loading", loaded: 0, total });
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.length;
+    if (loaded - announced >= PROGRESS_STEP) {
+      announced = loaded;
+      post({ kind: "status", state: "loading", loaded, total });
+    }
+  }
+  const bytes = new Uint8Array(loaded);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.length;
+  }
+  return bytes;
 }
 
 function mean(digits: DigitReading[]): number {
