@@ -53,6 +53,13 @@ const schema = z
   .refine((values) => values.frequency !== "monthly" || Boolean(values.dayOfMonth), {
     path: ["dayOfMonth"],
     message: "Pick a day of the month.",
+  })
+  // Both are "yyyy-mm-dd", so a string compare is a date compare. The backend
+  // enforces this too, but catching it here saves a round-trip and shows the
+  // error on the field instead of as a toast.
+  .refine((values) => !values.endDate || !values.startDate || values.endDate >= values.startDate, {
+    path: ["endDate"],
+    message: "The last date can't be before the first date.",
   });
 
 type FormValues = z.infer<typeof schema>;
@@ -341,7 +348,7 @@ export function ScheduleDialog({ mode, schedule, initialDate, trigger }: Schedul
               <FormField label="First Date" error={form.formState.errors.startDate?.message}>
                 <Input type="date" {...form.register("startDate")} />
               </FormField>
-              <FormField label="Last Date (optional)">
+              <FormField label="Last Date (optional)" error={form.formState.errors.endDate?.message}>
                 <Input type="date" {...form.register("endDate")} />
               </FormField>
             </div>
