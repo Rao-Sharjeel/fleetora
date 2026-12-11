@@ -861,13 +861,34 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
                     : "bg-black/70 text-white/35"
               }`}
             >
-              {live.value ? live.value.display : live.settling ? live.settling.display : EMPTY_SLOTS}
+              {live.value ? (
+                <>
+                  {live.value.reading}
+                  {/* The tenths, dimmed, because they are read but not kept.
+                      Reading them is what stops 34209.3 being recorded as
+                      342093 — a hundredfold error that looks like a plausible
+                      mileage — so the point has to be found and shown. What it
+                      must not do is promise to be stored: the odometer columns
+                      are whole kilometres, and a readout that says 34209.3
+                      over a record of 34209 is a discrepancy the operator has
+                      no way to see. Dim is the honest middle: the reader
+                      understood the cluster, and the bright part is the part
+                      that gets written down. */}
+                  {live.value.display.includes(".") && (
+                    <span className="opacity-40">.{live.value.display.split(".")[1]}</span>
+                  )}
+                </>
+              ) : live.settling ? (
+                live.settling.display
+              ) : (
+                EMPTY_SLOTS
+              )}
             </span>
             <span className="rounded-full bg-black/70 px-3 py-0.5 text-[0.7rem] text-white">
               {live.value
                 ? `${live.value.agree}/${live.value.of} frames agree · ${(live.value.confidence * 100).toFixed(0)}%${
                     live.value.movedByHand ? " · point moved by hand" : ""
-                  }`
+                  }${live.value.display.includes(".") ? " · tenths not recorded" : ""}`
                 : live.settling
                   ? `settling — ${live.settling.agree} of ${live.settling.needed} frames`
                   : live.state === "failed"
@@ -1104,7 +1125,7 @@ export function CameraView({ onCapture, variant = "photo", hint, onDetectQr, blu
           >
             {odoMode === "live"
               ? live.value
-                ? `Record ${live.value.display}`
+                ? `Record ${live.value.reading}`
                 : "Record"
               : capturing
                 ? "Processing…"
