@@ -12,6 +12,7 @@ import {
   readOdometerOnDevice,
   type CaptureInfo,
   type CaptureDiagnostics,
+  type LiveOdometerReading,
   type OnDeviceOdometerReading,
 } from "@fleetora/kiosk-core";
 
@@ -40,6 +41,14 @@ interface Result {
   preview: string;
   diagnostics?: CaptureDiagnostics;
   reading: OnDeviceOdometerReading | null;
+  /** What the live reader had settled on when Record was pressed, or null
+   *  when the frame came from photo mode. */
+  live: LiveOdometerReading | null;
+  /** Which button produced this frame. It changes how the numbers above
+   *  should be read: the live route takes the frame already on screen, with
+   *  no focus wait and no burst, so a middling focus score there is the cost
+   *  of the speed rather than a fault. */
+  requested: "live" | "photo";
   /** Set when the model itself failed to load or run, which is a different
    * problem from the reader declining a photo it could see. */
   error: string | null;
@@ -109,6 +118,8 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
       preview: dataUrl,
       diagnostics: info?.diagnostics,
       reading,
+      live: info?.liveReading ?? null,
+      requested: info?.requested ?? "photo",
       error,
       elapsedMs: performance.now() - startedAt,
       capturedAt: Date.now(),
@@ -157,7 +168,8 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
     );
   }
 
-  const { canvas, preview, diagnostics, reading, error, elapsedMs, capturedAt } = result;
+  const { canvas, preview, diagnostics, reading, live, requested, capturedAt } = result;
+  const { error, elapsedMs } = result;
   const megapixels = (canvas.width * canvas.height) / 1_000_000;
   // Recomputed rather than taken from the diagnostics, so this screen still
   // reports a focus score when the capture came from a path that has none.
@@ -179,6 +191,12 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
       }
     >
       <h1 className="text-lg font-semibold">What the reader was given</h1>
+
+      <p className="text-xs text-kiosk-muted">
+        {requested === "live"
+          ? "Recorded from the live reader: the frame already on screen, with no focus wait and no burst. The focus and candidate numbers below describe that frame — a middling score here is the price of answering in milliseconds, not a fault."
+          : "Taken in photo mode: autofocus was waited out, a still and a preview burst were compared, and the sharpest of them was read."}
+      </p>
 
       {/* The photo first and large: every other number on this screen is a
           summary of it, and a person can see "that is out of focus" faster
@@ -295,7 +313,42 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
         </p>
       )}
 
-      <h2 className="text-base font-semibold">What the reader made of it</h2>
+      {live && (
+        // What the live reader had settled on, kept beside what the slow path
+        // made of the same frame.
+        //
+        // This is the comparison the bench exists for now that there are two
+        // readers. Without it, pressing Record showed only the processing
+        // read of a frame that was never meant for it — no focus wait, no
+        // burst — and the live reader looked worse than it is while its own
+        // answer, the one that would have been recorded, went unreported.
+        <>
+          <h2 className="text-base font-semibold">What the live reader settled on</h2>
+          <div className="space-y-2 rounded-xl border border-kiosk-border p-3 text-left">
+            <OdometerDigits reading={live.reading} uncertainPositions={[]} />
+            {live.display.includes(".") && (
+              <p className="text-xs text-kiosk-muted">
+                Cluster showed <span className="font-semibold text-kiosk-text">{live.display}</span> — the tenths are
+                read but not stored, so the recorded value is {live.reading}.
+              </p>
+            )}
+            <dl className="grid grid-cols-2 gap-2">
+              <Metric label="Frames agreeing" value={`${live.agree} of ${live.of}`} />
+              <Metric label="Mean confidence" value={`${(live.confidence * 100).toFixed(1)}%`} />
+            </dl>
+            {live.movedByHand && (
+              <p className="text-xs text-kiosk-warning">
+                The decimal point was placed by hand, not found by the reader — which digits are whole kilometres is
+                the operator&apos;s judgement on this reading.
+              </p>
+            )}
+          </div>
+        </>
+      )}
+
+      <h2 className="text-base font-semibold">
+        {live ? "What the processing reader made of the same frame" : "What the reader made of it"}
+      </h2>
 
       {error ? (
         <div className="flex items-start gap-2 rounded-xl border border-kiosk-danger/40 bg-kiosk-danger/10 p-3 text-left">
@@ -375,6 +428,31 @@ export function OdometerTesterPage({ onClose }: { onClose: () => void }) {
               <Check className="h-3.5 w-3.5" /> Would be accepted without asking the guard to check it.
             </p>
           )}
+        </div>
+      )}
+
+      {live && (
+        // Do the two readers agree? This is the number worth taking away from
+        // a bench run, and the one neither card can state on its own.
+        //
+        // Disagreement is not automatically the live reader being wrong. The
+        // frame it is judged on was taken without a focus wait, because the
+        // live route does not need one — so the processing read here is
+        // working from a worse photograph than photo mode would have given
+        // it. What a disagreement does mean is that this cluster is one to
+        // photograph rather than to trust at a glance.
+        <div
+          className={`rounded-xl border p-3 text-left text-xs ${
+            reading && reading.reading === live.reading
+              ? "border-kiosk-accent/40 bg-kiosk-accent/10 text-kiosk-accent"
+              : "border-kiosk-warning/40 bg-kiosk-warning/10 text-kiosk-warning"
+          }`}
+        >
+          {!reading
+            ? `The live reader settled on ${live.reading}; the processing reader declined this frame entirely. On the live route that is common and not a failure — the frame was never focused for it.`
+            : reading.reading === live.reading
+              ? `Both readers say ${live.reading}.`
+              : `They disagree: live ${live.reading}, processing ${reading.reading}. Photograph this cluster in photo mode before trusting either.`}
         </div>
       )}
 
