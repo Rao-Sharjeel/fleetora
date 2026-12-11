@@ -53,6 +53,13 @@ const schema = z
   .refine((values) => values.frequency !== "monthly" || Boolean(values.dayOfMonth), {
     path: ["dayOfMonth"],
     message: "Pick a day of the month.",
+  })
+  // Both are "yyyy-mm-dd", so a string compare is a date compare. The backend
+  // enforces this too, but catching it here saves a round-trip and shows the
+  // error on the field instead of as a toast.
+  .refine((values) => !values.endDate || !values.startDate || values.endDate >= values.startDate, {
+    path: ["endDate"],
+    message: "The last date can't be before the first date.",
   });
 
 type FormValues = z.infer<typeof schema>;
@@ -117,6 +124,13 @@ export function ScheduleDialog({ mode, schedule, initialDate, trigger }: Schedul
   const { data: departments = [] } = useMasterCollection("departmentMasters");
   const createSchedule = useCreateTripSchedule();
   const updateSchedule = useUpdateTripSchedule();
+
+  // A schedule may hold a purpose or department that is no longer in the master
+  // list (renamed or retired since it was set). Without these the <Select>
+  // would have no option matching the stored value and render blank — making an
+  // edited schedule look like its purpose/department had been wiped.
+  const purposeNames = useMemo(() => new Set(purposes.map((p) => p.name)), [purposes]);
+  const departmentNames = useMemo(() => new Set(departments.map((d) => d.name)), [departments]);
 
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
@@ -264,6 +278,9 @@ export function ScheduleDialog({ mode, schedule, initialDate, trigger }: Schedul
                   <SelectValue placeholder="Select purpose" />
                 </SelectTrigger>
                 <SelectContent>
+                  {values.purpose && !purposeNames.has(values.purpose) && (
+                    <SelectItem value={values.purpose}>{values.purpose} (no longer listed)</SelectItem>
+                  )}
                   {purposes.map((purpose) => (
                     <SelectItem key={purpose.id} value={purpose.name}>
                       {purpose.name}
@@ -284,6 +301,9 @@ export function ScheduleDialog({ mode, schedule, initialDate, trigger }: Schedul
                   <SelectValue placeholder="Select department" />
                 </SelectTrigger>
                 <SelectContent>
+                  {values.department && !departmentNames.has(values.department) && (
+                    <SelectItem value={values.department}>{values.department} (no longer listed)</SelectItem>
+                  )}
                   {departments.map((department) => (
                     <SelectItem key={department.id} value={department.name}>
                       {department.name}
@@ -328,7 +348,7 @@ export function ScheduleDialog({ mode, schedule, initialDate, trigger }: Schedul
               <FormField label="First Date" error={form.formState.errors.startDate?.message}>
                 <Input type="date" {...form.register("startDate")} />
               </FormField>
-              <FormField label="Last Date (optional)">
+              <FormField label="Last Date (optional)" error={form.formState.errors.endDate?.message}>
                 <Input type="date" {...form.register("endDate")} />
               </FormField>
             </div>

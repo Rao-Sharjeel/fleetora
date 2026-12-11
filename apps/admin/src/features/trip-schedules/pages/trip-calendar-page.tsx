@@ -18,6 +18,7 @@ import {
   CalendarRange,
   ChevronLeft,
   ChevronRight,
+  LayoutGrid,
   Pencil,
   Repeat,
   Route,
@@ -31,7 +32,8 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { MonthGrid } from "@/features/trip-schedules/components/month-grid";
+import { CALENDAR_TONES, MonthGrid, toneFor } from "@/features/trip-schedules/components/month-grid";
+import { BOARD_DAYS, ScheduleBoard } from "@/features/trip-schedules/components/schedule-board";
 import { ScheduleDialog } from "@/features/trip-schedules/components/schedule-dialog";
 import {
   useCalendar,
@@ -47,7 +49,18 @@ import type { CalendarEntry } from "@/types";
 
 const ALL = "all";
 
-type View = "month" | "week";
+/** Which tones get a swatch, in the order a day actually moves through them. */
+const LEGEND = ["recurring", "planned", "open", "completed", "blocked"] as const;
+
+const STEP_LABEL: Record<View, string> = { board: "fortnight", month: "month", week: "week" };
+
+type View = "board" | "month" | "week";
+
+const VIEWS = [
+  ["board", "Board", LayoutGrid],
+  ["month", "Month", CalendarDays],
+  ["week", "Week", CalendarRange],
+] as const;
 
 export function TripCalendarPage() {
   const navigate = useNavigate();
@@ -67,23 +80,33 @@ export function TripCalendarPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const [view, setView] = useState<View>("month");
+  // The board leads: "which vehicle is committed when" is the question this
+  // screen exists to answer, and a month of day-cells cannot show it.
+  const [view, setView] = useState<View>("board");
   const [anchor, setAnchor] = useState(initialDay);
   const [selected, setSelected] = useState<Date>(initialDay);
   const [vehicleFilter, setVehicleFilter] = useState(ALL);
 
   // The window asked of the API is padded to whole weeks, because the grid
   // shows the days either side of the month and they must carry their trips.
+  const boardStart = useMemo(() => startOfWeek(anchor, { weekStartsOn: 1 }), [anchor]);
+
   const { from, to } = useMemo(() => {
     if (view === "week") {
       const start = startOfWeek(anchor, { weekStartsOn: 1 });
       return { from: format(start, "yyyy-MM-dd"), to: format(addDays(start, 6), "yyyy-MM-dd") };
     }
+    if (view === "board") {
+      return {
+        from: format(boardStart, "yyyy-MM-dd"),
+        to: format(addDays(boardStart, BOARD_DAYS - 1), "yyyy-MM-dd"),
+      };
+    }
     return {
       from: format(startOfWeek(startOfMonth(anchor), { weekStartsOn: 1 }), "yyyy-MM-dd"),
       to: format(endOfWeek(endOfMonth(anchor), { weekStartsOn: 1 }), "yyyy-MM-dd"),
     };
-  }, [anchor, view]);
+  }, [anchor, view, boardStart]);
 
   const { data: calendar, isLoading } = useCalendar(from, to);
   const { data: schedules = [] } = useTripSchedules();
@@ -117,9 +140,11 @@ export function TripCalendarPage() {
   const activeSchedules = schedules.filter((schedule) => schedule.isActive);
 
   function step(direction: -1 | 1) {
-    setAnchor((current) =>
-      view === "week" ? addDays(current, direction * 7) : direction === 1 ? addMonths(current, 1) : subMonths(current, 1),
-    );
+    setAnchor((current) => {
+      if (view === "week") return addDays(current, direction * 7);
+      if (view === "board") return addDays(current, direction * BOARD_DAYS);
+      return direction === 1 ? addMonths(current, 1) : subMonths(current, 1);
+    });
   }
 
   async function handleEditOccurrence(entry: CalendarEntry) {
@@ -191,37 +216,59 @@ export function TripCalendarPage() {
 
       <Card>
         <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 pb-3">
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" size="icon" onClick={() => step(-1)} aria-label="Previous">
-              <ChevronLeft className="h-4 w-4" />
-            </Button>
-            <CardTitle className="min-w-44 text-center">
-              {view === "week"
-                ? `${format(startOfWeek(anchor, { weekStartsOn: 1 }), "d MMM")} – ${format(
-                    addDays(startOfWeek(anchor, { weekStartsOn: 1 }), 6),
-                    "d MMM yyyy",
-                  )}`
-                : format(anchor, "MMMM yyyy")}
+          <div className="flex items-center gap-3">
+            {/* The two arrows are joined into one control: they are a single
+                idea — move the window — and two loose icon buttons read as
+                two unrelated ones. */}
+            <div className="flex items-center overflow-hidden rounded-lg border border-input">
+              <button
+                type="button"
+                onClick={() => step(-1)}
+                aria-label={`Previous ${STEP_LABEL[view]}`}
+                className="px-2 py-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAnchor(new Date());
+                  setSelected(new Date());
+                }}
+                className="border-x border-input px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                onClick={() => step(1)}
+                aria-label={`Next ${STEP_LABEL[view]}`}
+                className="px-2 py-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+            <CardTitle className="font-display text-lg tracking-tight">
+              {view === "month" ? (
+                <>
+                  {format(anchor, "MMMM")}{" "}
+                  <span className="font-tabular font-normal text-muted-foreground">
+                    {format(anchor, "yyyy")}
+                  </span>
+                </>
+              ) : (
+                `${format(boardStart, "d MMM")} – ${format(
+                  addDays(boardStart, (view === "board" ? BOARD_DAYS : 7) - 1),
+                  "d MMM yyyy",
+                )}`
+              )}
             </CardTitle>
-            <Button variant="ghost" size="icon" onClick={() => step(1)} aria-label="Next">
-              <ChevronRight className="h-4 w-4" />
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setAnchor(new Date());
-                setSelected(new Date());
-              }}
-            >
-              Today
-            </Button>
           </div>
 
           <div className="flex items-center gap-2">
             {vehicles.length > 1 && (
               <Select value={vehicleFilter} onValueChange={setVehicleFilter}>
-                <SelectTrigger className="w-44">
+                <SelectTrigger className="h-8 w-40 text-xs">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -234,71 +281,77 @@ export function TripCalendarPage() {
                 </SelectContent>
               </Select>
             )}
-            <div className="flex overflow-hidden rounded-md border border-input">
-              <button
-                type="button"
-                onClick={() => setView("month")}
-                className={cn(
-                  "flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium transition-colors",
-                  view === "month" ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted",
-                )}
-              >
-                <CalendarDays className="h-3.5 w-3.5" /> Month
-              </button>
-              <button
-                type="button"
-                onClick={() => setView("week")}
-                className={cn(
-                  "flex items-center gap-1.5 border-l border-input px-3 py-1.5 text-xs font-medium transition-colors",
-                  view === "week" ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted",
-                )}
-              >
-                <CalendarRange className="h-3.5 w-3.5" /> Week
-              </button>
+            <div className="flex items-center gap-0.5 rounded-lg bg-muted p-0.5">
+              {VIEWS.map(([value, label, Icon]) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setView(value)}
+                  aria-pressed={view === value}
+                  className={cn(
+                    "flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                    view === value
+                      ? "bg-card text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <Icon className="h-3.5 w-3.5" /> {label}
+                </button>
+              ))}
             </div>
           </div>
         </CardHeader>
         <CardContent className="pt-0">
-          <MonthGrid
-            month={anchor}
-            entries={entries}
-            selected={selected}
-            onSelectDay={setSelected}
-            weekOnly={view === "week"}
-          />
-          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[0.6875rem] text-muted-foreground">
-            <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded border border-dashed border-primary/40 bg-primary/5" />
-              Recurring, not yet a plan
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded border border-warning/30 bg-warning/10" />
-              Planned
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded border border-secondary/30 bg-secondary/10" />
-              Out
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded border border-success/30 bg-success/10" />
-              Completed
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded border border-dashed border-border bg-muted" />
-              Recurring, but won't run
-            </span>
+          {view === "board" ? (
+            <ScheduleBoard
+              start={boardStart}
+              entries={entries}
+              selected={selected}
+              onSelectDay={setSelected}
+            />
+          ) : (
+            <MonthGrid
+              month={anchor}
+              entries={entries}
+              selected={selected}
+              onSelectDay={setSelected}
+              weekOnly={view === "week"}
+            />
+          )}
+          {/* Read straight off the same tone table the chips use, so a swatch
+              can never end up describing a colour the grid stopped using. */}
+          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[0.6875rem] text-muted-foreground">
+            {LEGEND.map((key) => {
+              const tone = CALENDAR_TONES[key];
+              return (
+                <span key={key} className="flex items-center gap-1.5">
+                  <span className={cn("flex items-center gap-1 rounded px-1 py-0.5", tone.chip)}>
+                    <tone.icon className="h-2.5 w-2.5" aria-hidden="true" />
+                  </span>
+                  {tone.label}
+                </span>
+              );
+            })}
           </div>
         </CardContent>
       </Card>
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card className="flex flex-col">
-          <CardHeader className="pb-3">
-            <CardTitle>{format(selected, "EEEE d MMMM")}</CardTitle>
-            <CardDescription className="mt-1">
-              {isSameDay(selected, new Date()) ? "Today" : "Selected day"} ·{" "}
-              {dayEntries.length} trip{dayEntries.length === 1 ? "" : "s"}
-            </CardDescription>
+          <CardHeader className="flex-row items-start justify-between gap-3 pb-3">
+            <div>
+              <CardTitle className="font-display text-base tracking-tight">
+                {format(selected, "EEEE d MMMM")}
+              </CardTitle>
+              <CardDescription className="mt-1">
+                {dayEntries.length} trip{dayEntries.length === 1 ? "" : "s"} on this day
+              </CardDescription>
+            </div>
+            {isSameDay(selected, new Date()) && (
+              <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-primary">
+                Today
+              </span>
+            )}
           </CardHeader>
           <CardContent className="flex flex-col gap-2 pt-0">
             {isLoading && <p className="text-sm text-muted-foreground">Loading…</p>}
@@ -314,14 +367,27 @@ export function TripCalendarPage() {
             {dayEntries.map((entry, index) => (
               <div
                 key={`${entry.source}-${entry.trip?.id ?? entry.scheduleId}-${index}`}
-                className="flex items-start justify-between gap-3 rounded-lg border border-border p-3"
+                className="group flex items-stretch gap-3 overflow-hidden rounded-xl border border-border bg-card transition-colors hover:border-primary/30 hover:bg-muted/30"
               >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-tabular text-sm font-semibold text-foreground">
-                      {entry.departsAt ? format(parseISO(entry.departsAt), "HH:mm") : "—"}
-                    </span>
-                    <span className="truncate text-sm font-medium text-foreground">
+                {/* The departure time is pulled out into a rail: a day's rows
+                    then line up as a timetable instead of a list of sentences. */}
+                <div
+                  className={cn(
+                    "flex w-16 shrink-0 flex-col items-center justify-center gap-0.5 border-r border-border/70 px-1 py-3",
+                    toneFor(entry).chip,
+                  )}
+                >
+                  <span className="font-tabular text-sm font-semibold">
+                    {entry.departsAt ? format(parseISO(entry.departsAt), "HH:mm") : "—"}
+                  </span>
+                  {entry.source === "schedule" && (
+                    <Repeat className="h-3 w-3 opacity-70" aria-label="Recurring" />
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate font-tabular text-sm font-semibold text-foreground">
                       {entry.source === "trip"
                         ? entry.trip?.vehicleRegistrationNumber
                         : entry.vehicleRegistrationNumber}
@@ -329,16 +395,16 @@ export function TripCalendarPage() {
                     {entry.source === "trip" ? (
                       <StatusBadge status={entry.trip!.effectiveStatus} />
                     ) : entry.blockedBy ? (
-                      <span className="flex items-center gap-1 rounded-full border border-destructive/30 bg-destructive/10 px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-destructive">
+                      <span className="flex items-center gap-1 rounded-full bg-destructive/10 px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-destructive">
                         <TriangleAlert className="h-3 w-3" /> Won't run
                       </span>
                     ) : (
-                      <span className="flex items-center gap-1 rounded-full border border-dashed border-primary/40 bg-primary/5 px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-primary">
-                        <Repeat className="h-3 w-3" /> Recurring
+                      <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-primary">
+                        Recurring
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 truncate text-xs text-muted-foreground">
+                  <p className="mt-0.5 truncate text-xs text-muted-foreground">
                     {[
                       entry.source === "trip" ? entry.trip?.driverName : entry.driverName,
                       entry.source === "trip" ? entry.trip?.destination : entry.destination,
@@ -348,7 +414,7 @@ export function TripCalendarPage() {
                       .join(" · ")}
                   </p>
                   {entry.blockedBy && (
-                    <p className="mt-1 text-xs text-destructive">
+                    <p className="mt-1.5 rounded-md bg-destructive/5 px-2 py-1 text-xs text-destructive">
                       The {entry.blockedBy} is booked elsewhere this day, so this one won't run. Free that
                       trip up, or skip this date to settle it.
                     </p>
@@ -356,7 +422,7 @@ export function TripCalendarPage() {
                 </div>
 
                 {canEdit && (
-                  <div className="flex shrink-0 gap-1">
+                  <div className="flex shrink-0 items-center gap-2 pr-2">
                     {entry.source === "schedule" && (
                       <>
                         <Button
@@ -399,7 +465,7 @@ export function TripCalendarPage() {
 
         <Card className="flex flex-col">
           <CardHeader className="pb-3">
-            <CardTitle>Recurring Trips</CardTitle>
+            <CardTitle className="font-display text-base tracking-tight">Recurring Trips</CardTitle>
             <CardDescription className="mt-1">
               {activeSchedules.length} running. Each one produces a plan on the morning it runs.
             </CardDescription>
@@ -417,13 +483,23 @@ export function TripCalendarPage() {
               return (
                 <div
                   key={schedule.id}
-                  className="flex items-start justify-between gap-3 rounded-lg border border-border p-3"
+                  className="flex items-start gap-3 rounded-xl border border-border bg-card p-3 transition-colors hover:border-primary/30 hover:bg-muted/30"
                 >
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-medium text-foreground">{schedule.name}</p>
-                    <p className="mt-1 truncate text-xs text-muted-foreground">
-                      {schedule.vehicleRegistrationNumber} · {schedule.driverName} ·{" "}
-                      {schedule.departureTime.slice(0, 5)} · {describePattern(schedule)}
+                  <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                    <Repeat className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-semibold text-foreground">{schedule.name}</p>
+                    <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+                      <span className="font-tabular font-medium text-foreground/80">
+                        {schedule.departureTime.slice(0, 5)}
+                      </span>
+                      <span>·</span>
+                      <span className="font-tabular">{schedule.vehicleRegistrationNumber}</span>
+                      <span>·</span>
+                      <span className="truncate">{schedule.driverName}</span>
+                      <span>·</span>
+                      <span>{describePattern(schedule)}</span>
                     </p>
                     {conflicts.length > 0 && (
                       <p className="mt-1 flex items-center gap-1 text-xs text-destructive">
@@ -434,7 +510,7 @@ export function TripCalendarPage() {
                     )}
                   </div>
                   {canEdit && (
-                    <div className="flex shrink-0 gap-1">
+                    <div className="flex shrink-0 items-center gap-2">
                       <ScheduleDialog mode="edit" schedule={schedule} />
                       <Button
                         variant="ghost"

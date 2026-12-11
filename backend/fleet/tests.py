@@ -887,6 +887,78 @@ class TripScheduleTests(TenantAPITestCase):
         self.assertEqual(by_source["trip"], [date(2027, 3, 1)])
         self.assertEqual(by_source["schedule"], [date(2027, 3, 2), date(2027, 3, 3)])
 
+    def _second_vehicle(self):
+        return Vehicle.objects.create(
+            registration_number="SCH-2222", company="Head Office", make="Toyota", model="Hiace",
+            year=2022, colour="Silver", fuel_type=Vehicle.FuelType.DIESEL,
+            expected_fuel_average_kmpl=8, current_odometer=5000,
+        )
+
+    def test_editing_a_schedule_does_not_clash_with_its_own_trips(self):
+        """Regression: the dry-run preview must exclude the schedule being
+        edited, the plans it has already stamped out included — or every date
+        of an established series reads back as 'already taken' (it did)."""
+        schedule = self.make_schedule(frequency=TripSchedule.Frequency.DAILY, start_date=date(2027, 3, 1))
+        schedule_engine.materialize_one(schedule, date(2027, 3, 2))
+        response = self.as_user(self.admin).post(
+            "/api/trip-schedules/preview/",
+            {
+                "vehicleId": str(self.vehicle.id),
+                "driverId": str(self.driver.id),
+                "departureTime": "08:00:00",
+                "frequency": "daily",
+                "startDate": "2027-03-01",
+                "endDate": "2027-03-05",
+                "scheduleId": str(schedule.id),  # as the edit form sends it
+                "days": 60,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["conflict_count"], 0)
+        self.assertTrue(all(occ["conflict"] == "" for occ in response.data["occurrences"]))
+
+    def test_two_schedules_sharing_a_driver_resolve_by_seniority(self):
+        """When two recurrences want the same driver on a day, the older one
+        keeps it and the newer yields — the same way every time, not by
+        whichever materialization happens to reach first."""
+        senior = self.make_schedule(name="Alpha route", frequency=TripSchedule.Frequency.DAILY)
+        junior = self.make_schedule(
+            name="Beta route", frequency=TripSchedule.Frequency.DAILY, vehicle=self._second_vehicle()
+        )
+        # A clear age gap, independent of create timing.
+        TripSchedule.objects.filter(pk=senior.pk).update(created_at=timezone.now() - timedelta(days=1))
+        day = date(2027, 3, 2)
+        created = schedule_engine.materialize_due(upto=day, from_date=day)
+        names = {trip.schedule.name for trip in created}
+        self.assertIn("Alpha route", names)
+        self.assertNotIn("Beta route", names)
+        conflict = TripScheduleException.objects.get(schedule=junior, date=day)
+        self.assertEqual(conflict.action, TripScheduleException.Action.CONFLICT)
+        self.assertIn("driver", conflict.reason)
+
+    def test_the_calendar_flags_an_occurrence_a_senior_schedule_will_take(self):
+        """The calendar must not promise the junior schedule's occurrence on a
+        day the senior one will take the shared driver — it would never run."""
+        self.make_schedule(name="Alpha route", frequency=TripSchedule.Frequency.DAILY)
+        self.make_schedule(
+            name="Beta route", frequency=TripSchedule.Frequency.DAILY, vehicle=self._second_vehicle()
+        )
+        TripSchedule.objects.filter(name="Alpha route").update(
+            created_at=timezone.now() - timedelta(days=1)
+        )
+        response = self.as_user(self.admin).get(
+            "/api/trips/calendar/", {"from": "2027-03-02", "to": "2027-03-02"}
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        by_sched = {
+            entry["schedule_name"]: entry
+            for entry in response.data["entries"]
+            if entry["source"] == "schedule"
+        }
+        self.assertEqual(by_sched["Alpha route"]["blocked_by"], "")
+        self.assertEqual(by_sched["Beta route"]["blocked_by"], "driver")
+
     def test_the_calendar_refuses_an_unbounded_window(self):
         response = self.as_user(self.admin).get(
             "/api/trips/calendar/", {"from": "2027-01-01", "to": "2029-01-01"}

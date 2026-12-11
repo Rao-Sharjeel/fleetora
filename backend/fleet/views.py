@@ -507,33 +507,17 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         materialized = {
             (entry["schedule_id"], entry["date"]) for entry in entries if entry["schedule_id"]
         }
-        # Which (vehicle|driver, local date) pairs are already spoken for by a
-        # one-off plan. An occurrence that lands on one of these will not
-        # become a trip when its date arrives, and saying nothing would have
-        # the calendar promise a trip that never runs — the owner would only
-        # find out afterwards.
-        committed: set[tuple] = set()
-        for entry in entries:
-            trip_data = entry["trip"]
-            if not trip_data or entry["schedule_id"]:
-                continue  # a schedule's own trip does not block its own series
-            if trip_data.get("status") not in ("planned", "open"):
-                continue
-            committed.add(("vehicle", str(trip_data.get("vehicle_id")), entry["date"]))
-            committed.add(("driver", str(trip_data.get("driver_id")), entry["date"]))
-
+        # Which occurrences will not actually run — the vehicle or driver is
+        # already spoken for that day, by a one-off plan or by a senior
+        # schedule. Computed the same way materialization decides what to skip
+        # (fleet.schedules), so the calendar never promises a trip that never
+        # runs — whether the clash is with a one-off or with another recurrence.
         active = TripSchedule.objects.select_related("vehicle", "driver").filter(is_active=True)
+        blocks = schedule_engine.occurrence_blocks(active, from_date, to_date)
         for occurrence in schedule_engine.occurrences(active, from_date, to_date):
             if (occurrence.schedule.id, occurrence.date) in materialized:
                 continue  # already on the calendar as a real trip
-            blocked_by = ""
-            for kind, held_id, day in committed:
-                if day != occurrence.date:
-                    continue
-                if kind == "vehicle" and held_id == str(occurrence.schedule.vehicle_id):
-                    blocked_by = "vehicle"
-                elif kind == "driver" and held_id == str(occurrence.schedule.driver_id):
-                    blocked_by = blocked_by or "driver"
+            blocked_by = blocks.get((occurrence.schedule.id, occurrence.date), "")
             entries.append(
                 {
                     "source": "schedule",
@@ -688,6 +672,15 @@ class TripScheduleViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
             start_date=data["start_date"],
             end_date=data.get("end_date"),
         )
+        # When previewing an *edit*, borrow the real schedule's identity and age
+        # so the dry run matches what it will actually produce: it must not
+        # clash with itself, and it must only yield to recurrences senior to it
+        # — exactly the schedule it already is, not a brand-new one.
+        if data.get("schedule_id"):
+            existing = TripSchedule.objects.filter(pk=data["schedule_id"]).first()
+            if existing is not None:
+                draft.pk = existing.pk
+                draft.created_at = existing.created_at
 
         start = max(data["start_date"], schedule_engine.today_local())
         end = start + timedelta(days=data["days"])

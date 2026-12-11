@@ -171,26 +171,54 @@ def occurrences(schedules, from_date: date, to_date: date) -> list[Occurrence]:
     return result
 
 
-def conflicts_for(schedule: TripSchedule, days: list[date], exclude_schedule_pk=None) -> dict[date, str]:
-    """Which of these dates this schedule could not claim, and why.
+def _is_senior(other: TripSchedule, schedule: TripSchedule) -> bool:
+    """Whether `other` outranks `schedule` for a slot they both want: the one
+    created earlier keeps it, with the primary key as a stable tie-break. A
+    schedule still being drafted (no created_at yet) ranks youngest, so its
+    preview yields to every saved schedule.
 
-    Checks the same ground TripPlanSerializer does — a vehicle or driver
-    already committed that day — plus other schedules' occurrences, which have
-    no rows yet and so cannot be found by querying trips. Used both as the
-    form's dry-run preview and by materialization, so a schedule is never
-    saved in a state that will quietly fail to produce trips.
+    Making the clash asymmetric this way is what lets the calendar, the preview
+    and materialization all agree on *which* of two colliding recurrences runs,
+    rather than it falling out of the order materialization happens to visit
+    them in (which left the newer schedule winning — the opposite of what an
+    operator expects from an established route).
     """
-    if not days:
-        return {}
+    self_created = getattr(schedule, "created_at", None)
+    if self_created is None:
+        return True
+    other_created = getattr(other, "created_at", None)
+    if other_created is None:
+        return False
+    if other_created != self_created:
+        return other_created < self_created
+    return str(other.pk) < str(schedule.pk)
 
+
+def _conflict_hits(schedule: TripSchedule, days, exclude_schedule_pk=None):
+    """Yields (date, which, reason) for every day in `days` this schedule
+    cannot claim — `which` is "vehicle" or "driver". A one-off booking always
+    wins; a clashing recurrence wins only when it is senior (see _is_senior).
+
+    The shared core of conflicts_for (the preview and materialization) and
+    occurrence_blocks (the calendar), so all three judge a clash identically.
+    """
     wanted = set(days)
-    window_start, window_end = min(days), max(days)
-    found: dict[date, str] = {}
+    if not wanted:
+        return
+    window_start, window_end = min(wanted), max(wanted)
+    own_pk = exclude_schedule_pk or schedule.pk
 
+    # Any real plan already holding this vehicle or driver that day blocks the
+    # occurrence — a one-off booking or another schedule's stamped-out trip —
+    # so materialization never double-books. The one plan it must NOT count is
+    # this schedule's own (schedule_id == own_pk): reading that back as a clash
+    # against itself is what made every date of an edited schedule's preview
+    # look taken. Django keeps the one-off rows (schedule_id IS NULL) in an
+    # exclude() like this, so those still block.
     committed = (
         Trip.objects.filter(status__in=(Trip.Status.PLANNED, Trip.Status.OPEN))
         .filter(_vehicle_or_driver_q(schedule))
-        .exclude(schedule=schedule)
+        .exclude(schedule_id=own_pk)
         .values_list("planned_out_time", "occurrence_date", "vehicle_id", "trip_number")
     )
     for planned_out_time, occurrence_date, vehicle_id, trip_number in committed:
@@ -199,21 +227,50 @@ def conflicts_for(schedule: TripSchedule, days: list[date], exclude_schedule_pk=
         )
         if day is None or day not in wanted:
             continue
-        who = "vehicle" if vehicle_id == schedule.vehicle_id else "driver"
-        found.setdefault(day, f"{trip_number} already has this {who} that day")
+        which = "vehicle" if vehicle_id == schedule.vehicle_id else "driver"
+        yield day, which, f"{trip_number} already has this {which} that day"
 
     others = (
         TripSchedule.objects.filter(is_active=True)
         .filter(_vehicle_or_driver_q(schedule))
-        .exclude(pk=exclude_schedule_pk or schedule.pk)
+        .exclude(pk=own_pk)
     )
     for other in others:
+        if not _is_senior(other, schedule):
+            continue
+        which = "vehicle" if other.vehicle_id == schedule.vehicle_id else "driver"
         for day in occurrence_dates(other, window_start, window_end):
             if day in wanted:
-                who = "vehicle" if other.vehicle_id == schedule.vehicle_id else "driver"
-                found.setdefault(day, f"“{other.name}” already has this {who} that day")
+                yield day, which, f"“{other.name}” already has this {which} that day"
 
+
+def conflicts_for(schedule: TripSchedule, days: list[date], exclude_schedule_pk=None) -> dict[date, str]:
+    """Which of these dates this schedule could not claim, and why — the first
+    reason found per date. Used by the form's dry-run preview and by
+    materialization, so a schedule is never saved in a state that will quietly
+    fail to produce trips.
+    """
+    found: dict[date, str] = {}
+    for day, _which, reason in _conflict_hits(schedule, list(days), exclude_schedule_pk):
+        found.setdefault(day, reason)
     return found
+
+
+def occurrence_blocks(schedules, from_date: date, to_date: date) -> dict[tuple, str]:
+    """For the calendar: which (schedule_id, date) occurrences will not run
+    because the vehicle or driver is already spoken for — by a one-off booking
+    or by a senior schedule. The value is "vehicle" or "driver".
+
+    Without this the calendar promised every active schedule's occurrence, even
+    the ones materialization would quietly skip for a clash with another
+    recurrence — so a day could show two trips it could never actually run.
+    """
+    blocks: dict[tuple, str] = {}
+    for schedule in schedules:
+        days = occurrence_dates(schedule, from_date, to_date)
+        for day, which, _reason in _conflict_hits(schedule, days, exclude_schedule_pk=schedule.pk):
+            blocks.setdefault((schedule.id, day), which)
+    return blocks
 
 
 def _vehicle_or_driver_q(schedule: TripSchedule) -> Q:
