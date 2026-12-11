@@ -118,6 +118,13 @@ export function ScheduleDialog({ mode, schedule, initialDate, trigger }: Schedul
   const createSchedule = useCreateTripSchedule();
   const updateSchedule = useUpdateTripSchedule();
 
+  // A schedule may hold a purpose or department that is no longer in the master
+  // list (renamed or retired since it was set). Without these the <Select>
+  // would have no option matching the stored value and render blank — making an
+  // edited schedule look like its purpose/department had been wiped.
+  const purposeNames = useMemo(() => new Set(purposes.map((p) => p.name)), [purposes]);
+  const departmentNames = useMemo(() => new Set(departments.map((d) => d.name)), [departments]);
+
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
     defaultValues: schedule ? scheduleToFormValues(schedule) : defaultValues,
@@ -264,6 +271,9 @@ export function ScheduleDialog({ mode, schedule, initialDate, trigger }: Schedul
                   <SelectValue placeholder="Select purpose" />
                 </SelectTrigger>
                 <SelectContent>
+                  {values.purpose && !purposeNames.has(values.purpose) && (
+                    <SelectItem value={values.purpose}>{values.purpose} (no longer listed)</SelectItem>
+                  )}
                   {purposes.map((purpose) => (
                     <SelectItem key={purpose.id} value={purpose.name}>
                       {purpose.name}
@@ -284,6 +294,9 @@ export function ScheduleDialog({ mode, schedule, initialDate, trigger }: Schedul
                   <SelectValue placeholder="Select department" />
                 </SelectTrigger>
                 <SelectContent>
+                  {values.department && !departmentNames.has(values.department) && (
+                    <SelectItem value={values.department}>{values.department} (no longer listed)</SelectItem>
+                  )}
                   {departments.map((department) => (
                     <SelectItem key={department.id} value={department.name}>
                       {department.name}
