@@ -150,6 +150,19 @@ const QR_SCAN_INTERVAL_MS = 300;
 const EMPTY_SLOTS = "— — — — — —";
 
 /**
+ * How far the preview may be magnified in software when the camera offers no
+ * zoom of its own.
+ *
+ * Four, because of what the crop is worth at the far end. The guide box is
+ * 82% of the frame wide; at 4x on a 1920-wide stream it maps to roughly 390
+ * source pixels, which is still above the recogniser's 320px input floor, so
+ * nothing is being upscaled into the model. Past that the crop starts
+ * arriving smaller than the model wants and the extra magnification is
+ * invented detail — which reads worse, not better, and does it confidently.
+ */
+const MAX_DIGITAL_ZOOM = 4;
+
+/**
  * Low-res default streams (some Android WebViews land on ~640x480) make both
  * the QR decoder and the odometer OCR miss far more often than a phone's own
  * camera app, which always requests a high-res stream — so ask for one too.
@@ -184,6 +197,18 @@ export function CameraView({
   onUsage,
 }: CameraViewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  /**
+   * The preview's layout box, which the magnification does not move.
+   *
+   * Every on-screen rectangle has to be measured against this and not against
+   * the video element. getBoundingClientRect reports a *transformed* box, so
+   * once the preview is magnified the video's own rect is both larger than
+   * its layout box and offset from it — and measuring the guide box against
+   * it applies the zoom twice, landing the crop on the wrong part of the
+   * frame entirely. This div is the video's parent, fills it exactly, and
+   * carries no transform.
+   */
+  const frameRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -201,6 +226,26 @@ export function CameraView({
   const [caps, setCaps] = useState<CameraCapabilities>({ torch: false, zoom: null, tapToFocus: false });
   const [torchOn, setTorchOn] = useState(false);
   const [zoom, setZoomValue] = useState(1);
+  /**
+   * Preview magnification done by this app rather than by the camera.
+   *
+   * The gate device has no zoom capability — two rear lenses, but the second
+   * is an auxiliary sensor Chrome cannot address, and the main one exposes no
+   * zoom range — so the hardware slider never appears there. That mattered
+   * more than it looks: zoom's value to the live reader was never extra
+   * sensor pixels, it was a *tighter crop*. The recogniser squashes whatever
+   * the guide box holds to a fixed 48px height, so a cluster occupying a
+   * sixth of the box arrives about 8px tall and is unreadable, while the same
+   * cluster filling the box arrives at 40px and reads. Cropping tighter fixes
+   * that without the camera's help.
+   *
+   * It is not as good as hardware zoom, which narrows the field of view
+   * before the frame is encoded and so keeps full stream resolution on the
+   * part that matters. This throws away the pixels outside the crop. But the
+   * pixels it keeps are the ones the recogniser was going to be given
+   * anyway, so for reading digits the two are much closer than they sound.
+   */
+  const [digitalZoom, setDigitalZoom] = useState(1);
   const [focusPoint, setFocusPoint] = useState<FocusPoint | null>(null);
   /** The stream was acquired but no frames are arriving — a black preview. */
   const [stalled, setStalled] = useState(false);
@@ -272,6 +317,7 @@ export function CameraView({
         if (!cancelled) {
           setCaps(available);
           setZoomValue(available.zoom?.min ?? 1);
+          setDigitalZoom(1);
           setTorchOn(false);
         }
       } catch {
@@ -404,19 +450,49 @@ export function CameraView({
    * `object-fit: cover`, so the visible region is a centred sub-rectangle of
    * the frame and the outline has to be mapped back the same way a crop is.
    */
+  /**
+   * Undoes the digital magnification, so a rectangle drawn on the magnified
+   * preview is expressed in the coordinates the unmagnified element had.
+   *
+   * The preview is magnified with a CSS transform about its own centre, which
+   * costs nothing and runs on the GPU. Everything downstream — the guide-box
+   * crop, tap-to-focus, the still mapping — asks where an on-screen rectangle
+   * sits in the video's pixels, and all of it would be wrong by the zoom
+   * factor without this step. Doing it here, in one place, is what keeps the
+   * magnification from having to be understood anywhere else: the crop the
+   * reader gets is simply tighter, which is the whole point of it.
+   */
+  const unzoomOverlay = useCallback(
+    (video: HTMLVideoElement, rect: { left: number; top: number; width: number; height: number }) => {
+      if (digitalZoom <= 1) return rect;
+      const cx = video.clientWidth / 2;
+      const cy = video.clientHeight / 2;
+      return {
+        left: cx + (rect.left - cx) / digitalZoom,
+        top: cy + (rect.top - cy) / digitalZoom,
+        width: rect.width / digitalZoom,
+        height: rect.height / digitalZoom,
+      };
+    },
+    [digitalZoom],
+  );
+
   const guideRect = useCallback((): LockedRegion | null => {
     const video = videoRef.current;
     const overlay = overlayRef.current;
     if (!video?.videoWidth || !overlay) return null;
-    const videoBox = video.getBoundingClientRect();
+    const videoBox = (frameRef.current ?? video).getBoundingClientRect();
     const overlayBox = overlay.getBoundingClientRect();
-    return mapOverlayToVideoRect(video, {
-      left: overlayBox.left - videoBox.left,
-      top: overlayBox.top - videoBox.top,
-      width: overlayBox.width,
-      height: overlayBox.height,
-    });
-  }, []);
+    return mapOverlayToVideoRect(
+      video,
+      unzoomOverlay(video, {
+        left: overlayBox.left - videoBox.left,
+        top: overlayBox.top - videoBox.top,
+        width: overlayBox.width,
+        height: overlayBox.height,
+      }),
+    );
+  }, [unzoomOverlay]);
 
   /**
    * The region focus is judged on: inside the guide box.
@@ -560,7 +636,7 @@ export function CameraView({
   function handlePreviewTap(event: React.MouseEvent<HTMLDivElement>) {
     const video = videoRef.current;
     if (!video || video.videoWidth === 0) return;
-    const box = video.getBoundingClientRect();
+    const box = (frameRef.current ?? video).getBoundingClientRect();
     const left = event.clientX - box.left;
     const top = event.clientY - box.top;
     setFocusPoint({ left, top, key: Date.now() });
@@ -569,7 +645,7 @@ export function CameraView({
     // pointsOfInterest is in frame coordinates, and the preview is drawn with
     // object-fit: cover — so the tap has to be mapped the same way a crop is,
     // or the camera focuses on the wrong part of the scene.
-    const point = mapOverlayToVideoRect(video, { left, top, width: 1, height: 1 });
+    const point = mapOverlayToVideoRect(video, unzoomOverlay(video, { left, top, width: 1, height: 1 }));
     const videoTrack = track();
     if (videoTrack && caps.tapToFocus) {
       focusRef.current?.cancelRestore();
@@ -850,8 +926,20 @@ export function CameraView({
               to start. `autoPlay` is belt-and-braces next to the explicit
               play(): some WebViews never honour the call on a freshly attached
               srcObject. */}
-          <div className="h-full w-full">
-            <video ref={videoRef} playsInline autoPlay muted className="h-full w-full object-cover" />
+          <div ref={frameRef} className="h-full w-full">
+            {/* The magnification itself: a GPU transform about the centre,
+                with the parent clipping the overflow. Nothing is resampled
+                on the CPU and the stream is untouched — only which part of
+                it is on screen, and therefore which part the guide box
+                lands on. */}
+            <video
+              ref={videoRef}
+              playsInline
+              autoPlay
+              muted
+              className="h-full w-full object-cover"
+              style={digitalZoom > 1 ? { transform: `scale(${digitalZoom})` } : undefined}
+            />
           </div>
         </div>
 
@@ -1063,20 +1151,32 @@ export function CameraView({
           </button>
         )}
 
-        {caps.zoom && (
+        {/* One slider, whichever zoom this camera can do.
+            Hardware where it exists, because narrowing the field of view
+            before the frame is encoded keeps the full stream resolution on
+            the part that matters. Software where it does not — which on the
+            gate device is always, and used to mean no slider at all. The
+            operator is not asked to know the difference; the readout says
+            which is in use only because when a read goes wrong it is the
+            first thing worth knowing. */}
+        {(caps.zoom || variant === "odometer") && (
           <div className="absolute inset-x-4 bottom-12 flex items-center gap-3 rounded-full bg-black/60 px-4 py-2 backdrop-blur">
             <ZoomIn className="h-4 w-4 shrink-0 text-white" />
             <input
               type="range"
               aria-label="Zoom"
-              min={caps.zoom.min}
-              max={caps.zoom.max}
-              step={caps.zoom.step}
-              value={zoom}
-              onChange={(e) => onZoomChange(Number(e.target.value))}
+              min={caps.zoom ? caps.zoom.min : 1}
+              max={caps.zoom ? caps.zoom.max : MAX_DIGITAL_ZOOM}
+              step={caps.zoom ? caps.zoom.step : 0.1}
+              value={caps.zoom ? zoom : digitalZoom}
+              onChange={(e) =>
+                caps.zoom ? onZoomChange(Number(e.target.value)) : setDigitalZoom(Number(e.target.value))
+              }
               className="h-6 w-full accent-kiosk-accent"
             />
-            <span className="w-10 shrink-0 text-right text-xs text-white">{zoom.toFixed(1)}×</span>
+            <span className="w-14 shrink-0 text-right text-xs text-white">
+              {(caps.zoom ? zoom : digitalZoom).toFixed(1)}×{caps.zoom ? "" : " crop"}
+            </span>
           </div>
         )}
 
