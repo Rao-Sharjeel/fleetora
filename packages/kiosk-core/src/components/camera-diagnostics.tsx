@@ -61,7 +61,12 @@ export function CameraDiagnostics({
   // and "the browser offers a zoom range we rejected" are different faults
   // with different fixes, and the second is invisible from caps alone.
   const rawCaps = (track?.getCapabilities?.() ?? null) as
-    | (Record<string, unknown> & { zoom?: { min: number; max: number; step?: number } })
+    | (Record<string, unknown> & {
+        zoom?: { min: number; max: number; step?: number };
+        width?: { max?: number };
+        height?: { max?: number };
+        frameRate?: { max?: number };
+      })
     | null;
 
   const rows: Array<[string, string]> = [
@@ -94,7 +99,25 @@ export function CameraDiagnostics({
           }`
         : "not offered by this camera — slider hidden",
     ],
-    ["torch", caps.torch ? "offered" : "not offered"],
+    [
+      "torch",
+      caps.torch ? "offered" : "not offered",
+    ],
+    // What this camera could give if asked, against what it was asked for.
+    //
+    // On a phone with no zoom this is the only lever left that puts more real
+    // sensor pixels on the digits, and it is the one number that says whether
+    // pulling it would do anything. A camera already at its ceiling has
+    // nothing more to give and the answer is to stand closer; a camera
+    // streaming 1080p with a 4K ceiling is leaving most of its resolution
+    // unused, which on a small guide box is exactly the detail the recogniser
+    // is short of.
+    [
+      "max stream",
+      rawCaps?.width?.max
+        ? `${rawCaps.width.max}x${rawCaps.height?.max ?? "?"} @${rawCaps.frameRate?.max ?? "?"}fps — asked for 1920x1080`
+        : "not reported",
+    ],
     ["focus", `${((rawCaps?.focusMode as string[]) ?? []).join(",") || "none"} · tap=${caps.tapToFocus}`],
     ["cameras", cameras],
     ["browser", navigator.userAgent.slice(0, 80)],
