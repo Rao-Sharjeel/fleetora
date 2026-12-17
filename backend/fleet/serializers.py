@@ -379,6 +379,18 @@ class ReadOdometerSerializer(serializers.Serializer):
     base64 string of the captured (ideally already cropped) odometer photo."""
 
     image = serializers.CharField()
+    # Set by the kiosk when its own on-device reader declined this photo, to
+    # ask for the paid vision-model read instead of Tesseract. A flag rather
+    # than a separate endpoint because the two readers answer the same
+    # question; a flag rather than a server-side guess because only the kiosk
+    # knows whether its own reader already had a go.
+    escalate = serializers.BooleanField(required=False, default=False)
+    # The vehicle's last recorded reading, when the kiosk knows it. The
+    # strongest plausibility filter there is, and the reason this otherwise
+    # vehicle-agnostic endpoint accepts a vehicle-specific field at all:
+    # anything below it isn't this odometer. Optional — the Tesseract path
+    # never had it and still doesn't need it.
+    last_odometer = serializers.IntegerField(required=False, allow_null=True, min_value=0)
 
     def validate_image(self, value):
         # Kiosk sends canvas.toDataURL() output, which includes the
@@ -513,7 +525,6 @@ class TripPlanSerializer(serializers.Serializer):
         # series is never skipped for a trip that then failed to save.
         attrs["_blockers"] = blockers
         return attrs
-
 
 
 class GateOutSerializer(serializers.Serializer):

@@ -625,6 +625,254 @@ class OdometerReadTrailTests(TenantAPITestCase):
         self.assertEqual(response.status_code, 400)
 
 
+class AiOdometerReaderTests(SimpleTestCase):
+    """Post-checks on the paid vision reader's answer.
+
+    The model is never called here. Every test fakes its reply and checks what
+    this side does with it, because that is where the safety is: the prompt
+    states the rules, this code enforces them. A wrong number is written into a
+    vehicle's permanent odometer history; a decline costs one retake.
+    """
+
+    def read(self, payload, last_odometer=None):
+        from unittest.mock import patch
+
+        from fleet import ai_odometer
+
+        with patch.object(ai_odometer, "_ask_model", return_value=payload):
+            return ai_odometer.read_odometer_with_ai(tiny_jpeg_bytes(), last_odometer=last_odometer)
+
+    def test_a_clean_read_comes_back(self):
+        result = self.read({"readable": True, "reading": "324219", "problem": "none", "notes": ""})
+        self.assertEqual(result.reading, "324219")
+        self.assertEqual(result.problem, "none")
+
+    def test_separators_are_stripped(self):
+        # The schema asks for digits only; a model that sends "324,219" anyway
+        # has still read the odometer correctly.
+        result = self.read({"readable": True, "reading": "324,219", "problem": "none", "notes": ""})
+        self.assertEqual(result.reading, "324219")
+
+    def test_an_unreadable_photo_reads_nothing(self):
+        result = self.read({"readable": False, "reading": "", "problem": "glare", "notes": "washed out"})
+        self.assertIsNone(result.reading)
+        self.assertEqual(result.problem, "glare")
+        self.assertEqual(result.notes, "washed out")
+
+    def test_a_number_supplied_against_its_own_refusal_is_discarded(self):
+        # readable=false with a number in the reading field. Trusting the
+        # number here would take the model's guess and present it as a read.
+        result = self.read({"readable": False, "reading": "324219", "problem": "mid_roll", "notes": ""})
+        self.assertIsNone(result.reading)
+        self.assertEqual(result.problem, "mid_roll")
+
+    def test_too_few_digits_is_a_partial_read(self):
+        result = self.read({"readable": True, "reading": "219", "problem": "none", "notes": ""})
+        self.assertIsNone(result.reading)
+        self.assertEqual(result.problem, "implausible_length")
+
+    def test_too_many_digits_swept_in_another_number(self):
+        # A trip meter or a speedometer figure read alongside the odometer.
+        result = self.read({"readable": True, "reading": "32421912", "problem": "none", "notes": ""})
+        self.assertIsNone(result.reading)
+        self.assertEqual(result.problem, "implausible_length")
+
+    def test_a_reading_below_the_last_recorded_one_is_refused(self):
+        # The strongest filter available, and the reason the kiosk sends the
+        # vehicle's last reading: this is a trip meter, a dial, or the QR label.
+        result = self.read(
+            {"readable": True, "reading": "1200", "problem": "none", "notes": ""}, last_odometer=324000
+        )
+        self.assertIsNone(result.reading)
+        self.assertEqual(result.problem, "below_last_odometer")
+
+    def test_the_last_recorded_reading_itself_is_allowed(self):
+        # A vehicle that went out and came back without moving. Equal is fine;
+        # only going backwards is impossible.
+        result = self.read(
+            {"readable": True, "reading": "324000", "problem": "none", "notes": ""}, last_odometer=324000
+        )
+        self.assertEqual(result.reading, "324000")
+
+    def test_an_answer_with_no_digits_reads_nothing(self):
+        result = self.read({"readable": True, "reading": "not visible", "problem": "none", "notes": ""})
+        self.assertIsNone(result.reading)
+        self.assertEqual(result.problem, "empty_reading")
+
+    def test_an_api_failure_reads_nothing_rather_than_raising(self):
+        # A gate with a dead network, an expired key or no credit has to behave
+        # exactly like a gate whose photo was unreadable — a path the kiosk
+        # already handles — not throw an error at a guard holding a phone.
+        from unittest.mock import patch
+
+        from fleet import ai_odometer
+
+        with patch.object(ai_odometer, "_ask_model", side_effect=RuntimeError("no credit")):
+            with self.assertLogs("fleet.ai_odometer", level="ERROR"):
+                result = ai_odometer.read_odometer_with_ai(tiny_jpeg_bytes())
+        self.assertIsNone(result.reading)
+        self.assertEqual(result.problem, "reader_error")
+
+    def test_an_oversized_image_is_refused_before_any_spend(self):
+        from fleet.ai_odometer import read_odometer_with_ai
+        from fleet.services import MAX_IMAGE_BYTES, OdometerImageTooLarge
+
+        with self.assertRaises(OdometerImageTooLarge):
+            read_odometer_with_ai(b"x" * (MAX_IMAGE_BYTES + 1))
+
+
+def tiny_jpeg_bytes() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), (20, 20, 20)).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+class AiOdometerBudgetTests(TenantAPITestCase):
+    """The per-day ceiling on paid reads.
+
+    It is a hard stop on money, not a quality control: a stuck kiosk or a retry
+    loop must not be able to run up a bill, and the endpoint that triggers a
+    paid call is reachable by any paired gate phone.
+    """
+
+    def test_reads_are_claimed_until_the_ceiling_then_refused(self):
+        from fleet.ai_odometer import claim_ai_read
+        from fleet.models import AiOdometerUsage
+
+        with self.settings(ODOMETER_AI_DAILY_LIMIT=2):
+            self.assertTrue(claim_ai_read())
+            self.assertTrue(claim_ai_read())
+            with self.assertLogs("fleet.ai_odometer", level="WARNING"):
+                self.assertFalse(claim_ai_read())
+        # Three attempts, two paid for.
+        self.assertEqual(AiOdometerUsage.objects.get().calls, 2)
+
+    def test_a_zero_limit_means_no_ceiling(self):
+        from fleet.ai_odometer import claim_ai_read
+
+        with self.settings(ODOMETER_AI_DAILY_LIMIT=0):
+            for _ in range(5):
+                self.assertTrue(claim_ai_read())
+
+    def test_claiming_counts_the_call_not_the_answer(self):
+        # A read is claimed before the request goes out, because a call that
+        # times out has already been billed.
+        from fleet.ai_odometer import claim_ai_read, record_ai_answer
+        from fleet.models import AiOdometerUsage
+
+        with self.settings(ODOMETER_AI_DAILY_LIMIT=10):
+            claim_ai_read()
+            claim_ai_read()
+            record_ai_answer()
+        usage = AiOdometerUsage.objects.get()
+        self.assertEqual((usage.calls, usage.answered), (2, 1))
+
+
+class ReadOdometerEndpointTests(TenantAPITestCase):
+    """Which reader answers /vehicles/read-odometer/, and how it is labelled."""
+
+    def setUp(self):
+        super().setUp()
+        self.device = KioskDevice.objects.create(tenant=self.tenant, name="Gate 1 phone", apps=["entry"])
+        self.device.installation_id = "install-read"
+        self.device.save(update_fields=["installation_id"])
+
+    def post(self, **payload):
+        payload.setdefault("image", tiny_jpeg_data_url())
+        return self.client.post(
+            "/api/vehicles/read-odometer/",
+            payload,
+            format="json",
+            HTTP_X_KIOSK_API_KEY=self.device.api_key,
+            HTTP_X_KIOSK_INSTALL_ID=self.device.installation_id,
+        )
+
+    def test_an_escalation_with_the_reader_switched_off_falls_back_to_tesseract(self):
+        # A deployment that never configured a key must keep the behaviour it
+        # had before this reader existed, not fail.
+        #
+        # Tesseract itself is patched out, here and below: it is a system
+        # binary that a developer's machine need not have, and what is being
+        # checked is which reader the endpoint chose, not what it read.
+        from unittest.mock import patch
+
+        from fleet.services import OdometerReading
+
+        with self.settings(ODOMETER_AI_ENABLED=False):
+            with patch(
+                "fleet.views.extract_odometer_reading",
+                return_value=OdometerReading(reading=None, confident=False),
+            ):
+                response = self.post(escalate=True)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["reader"], "server")
+
+    def test_an_escalation_uses_the_ai_reader_and_never_calls_it_confident(self):
+        from unittest.mock import patch
+
+        from fleet.ai_odometer import AiOdometerReading
+
+        reading = AiOdometerReading(reading="324219", problem="none", notes="")
+        with self.settings(
+            ODOMETER_AI_ENABLED=True, ODOMETER_AI_API_KEY="test-key", ODOMETER_AI_DAILY_LIMIT=10
+        ):
+            with patch("fleet.views.read_odometer_with_ai", return_value=reading) as reader:
+                response = self.post(escalate=True, lastOdometer=324000)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["reading"], "324219")
+        self.assertEqual(response.data["reader"], "ai")
+        # The whole point: this number reaches the kiosk's confirmation screen,
+        # never the odometer log unchecked.
+        self.assertFalse(response.data["confident"])
+        # The vehicle's last reading has to reach the reader, or the filter
+        # that makes this safe is not applied.
+        self.assertEqual(reader.call_args.kwargs["last_odometer"], 324000)
+
+    def test_the_flag_alone_enables_the_reader(self):
+        # No key in settings. The SDK resolves one from the environment, which
+        # is how the eval harness runs against a developer sign-in — and the
+        # flag is off by default, so this cannot spend money by accident.
+        from fleet.ai_odometer import ai_reading_available
+
+        with self.settings(ODOMETER_AI_ENABLED=True, ODOMETER_AI_API_KEY=""):
+            self.assertTrue(ai_reading_available())
+        with self.settings(ODOMETER_AI_ENABLED=False, ODOMETER_AI_API_KEY="test-key"):
+            self.assertFalse(ai_reading_available())
+
+    def test_a_capture_that_was_not_escalated_never_spends_money(self):
+        from unittest.mock import patch
+
+        from fleet.services import OdometerReading
+
+        with self.settings(ODOMETER_AI_ENABLED=True, ODOMETER_AI_API_KEY="test-key"):
+            with patch("fleet.views.read_odometer_with_ai") as reader, patch(
+                "fleet.views.extract_odometer_reading",
+                return_value=OdometerReading(reading="324219", confident=True),
+            ):
+                response = self.post()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["reader"], "server")
+        reader.assert_not_called()
+
+    def test_an_escalation_past_the_daily_ceiling_reads_nothing(self):
+        from unittest.mock import patch
+
+        with self.settings(
+            ODOMETER_AI_ENABLED=True, ODOMETER_AI_API_KEY="test-key", ODOMETER_AI_DAILY_LIMIT=1
+        ):
+            with patch("fleet.views.read_odometer_with_ai") as reader:
+                reader.return_value = type("R", (), {"reading": None, "problem": "glare", "notes": ""})()
+                self.assertEqual(self.post(escalate=True).status_code, 200)
+                with self.assertLogs("fleet.ai_odometer", level="WARNING"):
+                    second = self.post(escalate=True)
+        self.assertEqual(second.data["problem"], "daily_limit")
+        self.assertIsNone(second.data["reading"])
+        self.assertFalse(second.data["confident"])
+        # One claim, one call. The refused one never reached the model.
+        self.assertEqual(reader.call_count, 1)
+
+
 class TripScheduleTests(TenantAPITestCase):
     """Recurring trips: fixed route, driver, vehicle and time.
 

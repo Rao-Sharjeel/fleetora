@@ -8,6 +8,7 @@ import {
   preloadOdometerModel,
   ODOMETER_ATTEMPT_LIMIT,
   logOdometerRead,
+  toReaderJpeg,
   type CaptureInfo,
   type OdometerReadOutcome,
 } from "@fleetora/kiosk-core";
@@ -60,7 +61,7 @@ export function CaptureOdometerPage() {
     const attempt = odometerAttempts + 1;
     // Which reader produced the verdict, and how sure it was. Set during the
     // read below and read by fileRead afterwards.
-    let onDeviceRan = true;
+    let readerUsed: "on_device" | "server" | "ai" = "on_device";
     let onDeviceConfidence: number | undefined;
     /** Files this capture for the record. Called on every path out of the
      * read, including the failures — a trail of only the captures that
@@ -75,7 +76,7 @@ export function CaptureOdometerPage() {
         photo: dataUrl,
         reading: value ? Number(value) : undefined,
         outcome,
-        reader: onDeviceRan ? "on_device" : "server",
+        reader: readerUsed,
         confidence: onDeviceConfidence,
         attempt,
         durationMs: Math.round(performance.now() - startedAt),
@@ -111,12 +112,12 @@ export function CaptureOdometerPage() {
       // On-device first: it finds and reads the digits anywhere on the
       // cluster, and needs no round trip. The server stays as the fallback for
       // devices where the model won't load.
-      // A decline and a breakdown are different things, and collapsing them
-      // cost seconds on every failed capture: the model declining sent the
-      // photo to the server as well, where Tesseract reads roughly 1 in 8 of
-      // these — a round trip that almost never changes the answer. The server
-      // is the fallback for a device whose model won't load, which is what a
-      // thrown error means.
+      // A decline and a breakdown are still different things, and they go to
+      // different readers. A thrown error means the model never loaded on this
+      // device, and Tesseract is the fallback for that. A decline means the
+      // model ran and wouldn't commit, and Tesseract reads roughly 1 in 8 of
+      // those — not worth the round trip, which is why a decline used to end
+      // here and send the guard back for another photo.
       let onDevice: Awaited<ReturnType<typeof readOdometerOnDevice>> = null;
       let modelRan = true;
       try {
@@ -134,13 +135,68 @@ export function CaptureOdometerPage() {
         });
       } catch {
         modelRan = false;
-        onDeviceRan = false;
+        readerUsed = "server";
       }
       onDeviceConfidence = onDevice?.confidence;
 
-      const result = onDevice ?? (modelRan ? null : await readOdometerReading(dataUrl));
+      // The model ran and declined. That now escalates once to the paid vision
+      // reader on the server, which is a far stronger reader than Tesseract
+      // and costs money per call — so it is strictly a decline path, never a
+      // second opinion on a photo the phone already read. The alternative it
+      // replaces was not free either: a run of retakes at a barrier, ending in
+      // a reported issue for an administrator to chase.
+      //
+      // lastOdometer travels with it because that filter is what makes any of
+      // this safe: a number below the vehicle's last recorded reading is a
+      // trip meter, a dial, or the QR label, and the server throws it away.
+      let escalated: Awaited<ReturnType<typeof readOdometerReading>> | null = null;
+      if (modelRan && !onDevice) {
+        try {
+          // toReaderJpeg(canvas), not dataUrl. dataUrl is the stored evidence
+          // copy, which toStoredJpeg has flattened to 1600px across the whole
+          // frame — and these photos get taken with a steering wheel in the
+          // way, so the digits are a small part of a wide shot. Downscaling
+          // that frame is what destroys them. This crops the guide box out of
+          // the full-resolution capture instead, which is the same order the
+          // on-device reader works in.
+          escalated = await readOdometerReading(toReaderJpeg(canvas, info?.region ?? null), {
+            escalate: true,
+            lastOdometer: vehicle?.currentOdometer,
+          });
+          readerUsed = "ai";
+        } catch {
+          // Swallowed on purpose. Reading used to work with no network at all,
+          // and a gate on a weak signal must not have "couldn't read the
+          // odometer, retake it" turned into a network error by an escalation
+          // that is an improvement on the decline, not a precondition for it.
+          escalated = null;
+        }
+      }
+
+      // The crop again for the Tesseract path, for the same reason — its own
+      // contract asks for one ("accuracy degrades on a full, uncropped
+      // dashboard photo"), and it was being handed the whole frame.
+      const result =
+        onDevice ??
+        escalated ??
+        (modelRan ? null : await readOdometerReading(toReaderJpeg(canvas, info?.region ?? null)));
       const reading = result?.reading ?? "";
       const confident = Boolean(reading) && Boolean(result?.confident);
+
+      if (escalated?.problem === "below_last_odometer") {
+        // Read cleanly by the vision model and thrown out for going backwards.
+        // Same situation as the on-device case below, and it gets the same
+        // answer: another photo cannot change it.
+        const last = vehicle?.currentOdometer?.toLocaleString() ?? "the last recorded value";
+        setMessage(
+          `The reading on this cluster is below the vehicle's last recorded ${last} km. ` +
+            "A new photo won't change that — report it so an administrator can check the vehicle's recorded reading.",
+        );
+        fileRead("rejected");
+        setBlocked(true);
+        setBusy(false);
+        return;
+      }
 
       // onDevice, not result: the server fallback has no notion of this.
       if (onDevice?.belowLastOdometer && reading) {
@@ -188,7 +244,14 @@ export function CaptureOdometerPage() {
         !onDevice?.belowLastOdometer &&
         !onDevice?.missingTrailingDigit;
 
-      if (!confident && !unsureButRead) {
+      // The vision reader never answers `confident` — it has no per-digit
+      // confidence to gate on, and the eval set holds a 5-of-6-digit misread
+      // that scored 0.97 on a reader that does. So its readings take the same
+      // route as an unsure one: shown beside the photo for a person who can
+      // see the real cluster to confirm, which is the check they need.
+      const escalatedRead = Boolean(escalated?.reading);
+
+      if (!confident && !unsureButRead && !escalatedRead) {
         // Deliberately not "try a different angle": the angle is rarely the
         // problem, and sending the guard round the vehicle wastes an attempt.
         // What reliably helps is filling more of the frame with the digits and

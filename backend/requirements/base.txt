@@ -9,4 +9,7 @@ djangorestframework-camel-case==1.4.2
 psycopg[binary]==3.3.4
 Pillow==12.3.0
 pytesseract==0.3.13
+# Paid vision-model fallback for odometer reading (fleet/ai_odometer.py).
+# Imported lazily and inert without ODOMETER_AI_ENABLED + ANTHROPIC_API_KEY.
+anthropic==2.18.0
 django-storages[s3]==1.14.6

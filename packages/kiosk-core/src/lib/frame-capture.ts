@@ -420,6 +420,94 @@ export function toStoredJpeg(canvas: HTMLCanvasElement, maxEdge = 1600, quality 
 }
 
 /**
+ * A JPEG of just the digits, at the pixels the sensor actually captured.
+ *
+ * This is the payload for a *reader*, and it is a different thing from
+ * `toStoredJpeg` above, which produces evidence for a human. The distinction
+ * matters because of how these photos get taken: a steering wheel stops the
+ * phone getting near the cluster, so the odometer occupies a small part of a
+ * wide frame. Scaling that whole frame to 1600px — which is right for a stored
+ * copy, where the subject is "what did the camera see" — takes digits that
+ * were 60px across and leaves 24px of mush. Nothing reads that, on-device or
+ * in a datacentre.
+ *
+ * So: crop to the guide box first, at source resolution, and only then bound
+ * the result. The same order `readOdometerOnDevice` uses, and for the same
+ * reason. A cluster photographed from arm's length yields a crop well under
+ * the limit, which travels untouched — the digits arrive at whatever size the
+ * sensor managed, which is the most that can be asked of it.
+ *
+ * `region` is in `canvas`'s own pixels (CaptureInfo.region). With none, this
+ * falls back to the bounded whole frame, because a reader given a dashboard is
+ * still better off than one given nothing.
+ */
+export function toReaderJpeg(
+  canvas: HTMLCanvasElement,
+  region: { x: number; y: number; width: number; height: number } | null,
+  maxEdge = READER_MAX_EDGE,
+  quality = 0.92,
+): string {
+  const source = region ? cropWithPadding(canvas, region) : canvas;
+  const longest = Math.max(source.width, source.height);
+  // Never upscaled. Interpolation invents no detail, and it would cost upload
+  // bytes and image tokens to say the same thing less sharply.
+  if (longest <= maxEdge) return source.toDataURL("image/jpeg", quality);
+
+  const scale = maxEdge / longest;
+  const out = document.createElement("canvas");
+  out.width = Math.round(source.width * scale);
+  out.height = Math.round(source.height * scale);
+  const ctx = out.getContext("2d");
+  if (!ctx) return source.toDataURL("image/jpeg", quality);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(source, 0, 0, out.width, out.height);
+  return out.toDataURL("image/jpeg", quality);
+}
+
+/**
+ * Longest edge of a reader payload.
+ *
+ * Above roughly this, a vision model's own preprocessing scales the image down
+ * again, so the extra pixels buy nothing and are paid for twice — in upload
+ * time from a phone on gate wifi, and in image tokens.
+ */
+export const READER_MAX_EDGE = 1568;
+
+/**
+ * Margin added around the guide box, as a fraction of its size per side.
+ *
+ * The box is aimed by a person holding a phone at a windscreen, and one that
+ * clips a leading digit is the expensive kind of wrong: `376785` for `316785`
+ * is a plausible number nothing downstream can catch. The eval set has exactly
+ * that failure from a box that shaved the glyphs. Padding is cheap insurance —
+ * a little cluster around the digits costs a few tokens and gives the reader
+ * the context to see where the number starts and ends.
+ */
+const REGION_PADDING = 0.18;
+
+function cropWithPadding(
+  canvas: HTMLCanvasElement,
+  region: { x: number; y: number; width: number; height: number },
+): HTMLCanvasElement {
+  const padX = region.width * REGION_PADDING;
+  const padY = region.height * REGION_PADDING;
+  const x = Math.max(0, Math.round(region.x - padX));
+  const y = Math.max(0, Math.round(region.y - padY));
+  const width = Math.min(canvas.width - x, Math.round(region.width + padX * 2));
+  const height = Math.min(canvas.height - y, Math.round(region.height + padY * 2));
+  if (width < 1 || height < 1) return canvas;
+
+  const out = document.createElement("canvas");
+  out.width = width;
+  out.height = height;
+  const ctx = out.getContext("2d");
+  if (!ctx) return canvas;
+  ctx.drawImage(canvas, x, y, width, height, 0, 0, width, height);
+  return out;
+}
+
+/**
  * The CSS transform that makes a region of the video fill its container.
  *
  * The camera's own zoom magnifies about the sensor centre, so zooming in on an

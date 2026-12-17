@@ -47,6 +47,12 @@ from fleet.serializers import (
     VehicleListSerializer,
     VehicleSerializer,
 )
+from fleet.ai_odometer import (
+    ai_reading_available,
+    claim_ai_read,
+    read_odometer_with_ai,
+    record_ai_answer,
+)
 from fleet.services import OdometerImageTooLarge, extract_odometer_reading
 
 def _parse_date(value: str | None) -> date_cls | None:
@@ -202,19 +208,54 @@ class VehicleViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         the QR code from the same photo is decoded client-side — so this is
         vehicle-agnostic, unlike the other kiosk actions above.
 
-        confident=False means the kiosk must force a retake: there's no manual
-        digit-entry fallback in the kiosk UI, so a shaky OCR read can't be
-        allowed through as a guess.
+        confident=False means the kiosk must treat the number as a guess for a
+        person to check against the photo, not as an answer.
+
+        Two readers behind one action. `escalate` picks the paid vision model
+        (fleet/ai_odometer.py), which the kiosk asks for only once its own
+        on-device reader has declined a photo; everything else gets Tesseract.
+        The response says which one answered, because they are not equally
+        trustworthy and the kiosk files that in the capture trail.
         """
         serializer = ReadOdometerSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        image = data["image"]
+
+        if data["escalate"] and ai_reading_available():
+            if not claim_ai_read():
+                # Out of budget for today. Not an error the gate can act on, so
+                # it reads as an unreadable photo — the behaviour from before
+                # this reader existed.
+                return Response(
+                    {"reading": None, "confident": False, "reader": "ai", "problem": "daily_limit"}
+                )
+            try:
+                ai = read_odometer_with_ai(image, last_odometer=data.get("last_odometer"))
+            except OdometerImageTooLarge as exc:
+                return Response({"detail": str(exc)}, status=400)
+            if ai.reading:
+                record_ai_answer()
+            return Response(
+                {
+                    "reading": ai.reading,
+                    # Never confident, by design — see fleet/ai_odometer.py.
+                    # The kiosk shows the number beside the photo and asks a
+                    # person who can see the real cluster to confirm it.
+                    "confident": False,
+                    "reader": "ai",
+                    "problem": ai.problem,
+                }
+            )
 
         try:
-            result = extract_odometer_reading(serializer.validated_data["image"])
+            result = extract_odometer_reading(image)
         except OdometerImageTooLarge as exc:
             return Response({"detail": str(exc)}, status=400)
 
-        return Response({"reading": result.reading, "confident": result.confident})
+        return Response(
+            {"reading": result.reading, "confident": result.confident, "reader": "server"}
+        )
 
     @action(detail=True, methods=["post"], url_path="set-allowed-to-exit")
     def set_allowed_to_exit(self, request, pk=None):

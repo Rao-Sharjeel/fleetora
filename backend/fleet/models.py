@@ -518,6 +518,12 @@ class OdometerRead(models.Model):
         ON_DEVICE = "on_device"
         #: The server's Tesseract fallback, used when the model won't load.
         SERVER = "server"
+        #: The paid vision model, asked only about a photo the phone declined
+        #: (fleet/ai_odometer.py). Always lands as UNSURE, never CONFIDENT: a
+        #: person confirmed the number against the photo before it went
+        #: forward. Worth its own value because these cost money — this column
+        #: is how the spend is counted and how its hit rate is checked.
+        AI = "ai"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     vehicle = models.ForeignKey(Vehicle, on_delete=models.CASCADE, related_name="odometer_reads")
@@ -564,6 +570,36 @@ class OdometerRead(models.Model):
 def delete_odometer_read_photo(sender, instance, **kwargs):
     if instance.photo:
         instance.photo.delete(save=False)
+
+
+class AiOdometerUsage(models.Model):
+    """One row per day, counting paid vision-model odometer reads.
+
+    This exists to enforce ODOMETER_AI_DAILY_LIMIT, and it has to be a table
+    rather than a cache counter: there is no shared cache configured, so a
+    locmem counter would be per-worker and a four-worker droplet would quietly
+    allow four times the ceiling.
+
+    OdometerRead already records which reader answered, but it can't be the
+    counter — the kiosk files that trail after the fact, fire-and-forget, and
+    only once a vehicle is known, so a read that was paid for can be missing
+    from it. This is incremented before the call goes out.
+
+    Per-tenant, because fleet is a TENANT_APP: each tenant gets its own ceiling
+    in its own schema.
+    """
+
+    day = models.DateField(unique=True)
+    calls = models.PositiveIntegerField(default=0)
+    #: Reads that came back with a usable number, for a hit rate that says
+    #: whether the spend is buying anything.
+    answered = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["-day"]
+
+    def __str__(self) -> str:
+        return f"{self.day}: {self.answered}/{self.calls} answered"
 
 
 class FuelEntry(models.Model):

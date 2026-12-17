@@ -71,6 +71,11 @@ The production OCR path is Tesseract; nothing the server runs needs onnxruntime.
 ```bash
 backend/.venv/bin/python tools/odometer-eval/evaluate.py .odo-samples/
 backend/.venv/bin/python tools/odometer-eval/evaluate.py .odo-samples/ --show-candidates
+
+# Also score the paid vision-model fallback. Spends money: one API call per
+# photo the on-device reader declined. Needs ODOMETER_AI_ENABLED=1 and
+# ANTHROPIC_API_KEY in backend/.env.
+backend/.venv/bin/python tools/odometer-eval/evaluate.py .odo-samples/ --ai
 ```
 
 Put photos in `.odo-samples/` (gitignored — dashboard photos can identify a
@@ -82,6 +87,32 @@ hilux_night_glare_653931.jpg   ->  truth 653931
 ```
 
 Unlabelled files still run, reported as `UNLABELLED`, so you can eyeball them.
+
+## The paid fallback (`--ai`)
+
+`backend/fleet/ai_odometer.py` sends a declined photo to a vision model. It is
+off unless `ODOMETER_AI_ENABLED` is set, and it is only ever asked about a
+photo the on-device reader gave up on — about 1 capture in 8 — so `--ai` scores
+it on exactly those rows and leaves the rest alone.
+
+Two things make its numbers read differently from the columns beside them:
+
+- **It never answers confidently.** It has no per-digit confidence to gate on,
+  and this very sample set contains a 5-of-6-digit misread that scored 0.97 on
+  a reader that does. So every reading it produces goes to the kiosk's "I've
+  checked it — this is correct" screen, beside the photo, for a person who can
+  see the real cluster. Its hit rate is therefore a measure of how often it
+  saves a guard a run of retakes, not of what lands in the odometer log
+  unchecked.
+- **The decline reason is part of the output.** A declined cell shows
+  `(glare)`, `(mid_roll)`, `(below_last_odometer)` and so on. On the one
+  mechanical-drum photo this set has, `(mid_roll)` is the correct answer and a
+  number would have been the wrong one.
+
+Before turning it on in production, run `--ai` here and look at the wrong
+count. The reading chain's whole design rests on declines being cheap and wrong
+numbers being expensive, and a reader that answers in prose is the easiest
+place for that to go quietly wrong.
 
 ## Reading the output
 

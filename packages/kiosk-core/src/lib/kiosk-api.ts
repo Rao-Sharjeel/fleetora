@@ -11,6 +11,7 @@ import type {
   CreateAlertPayload,
   OpenTripLookup,
   OdometerReadingResult,
+  ServerReadOptions,
   LogOdometerReadPayload,
 } from "../types";
 import { ApiError, apiGet, apiPost } from "./api-client";
@@ -67,12 +68,34 @@ export function createFuelEntry(payload: CreateFuelEntryPayload): Promise<FuelEn
   return apiPost<FuelEntry>("/fuel-entries/", payload);
 }
 
-/** Server-side OCR of a captured odometer photo (see backend/fleet/services.py —
- * deliberately plain Tesseract, not a deep-learning OCR, given the production
- * droplet's thin RAM margin). `confident: false` means the kiosk should treat
- * the reading as a rough guess, not a final answer. */
-export function readOdometerReading(imageDataUrl: string): Promise<OdometerReadingResult> {
-  return apiPost<OdometerReadingResult>("/vehicles/read-odometer/", { image: imageDataUrl });
+/**
+ * Server-side OCR of a captured odometer photo. `confident: false` means the
+ * kiosk should treat the reading as a guess for a person to check against the
+ * photo, not as a final answer.
+ *
+ * Two readers behind one call:
+ *
+ * - default — Tesseract (backend/fleet/services.py), deliberately plain rather
+ *   than a deep-learning OCR given the production droplet's thin RAM margin.
+ *   It reads about 1 of 8 real dashboard photos, so it is only worth calling
+ *   when the on-device model wouldn't load at all.
+ * - `escalate` — the paid vision model (backend/fleet/ai_odometer.py), for a
+ *   photo the on-device reader *did* run on and declined. Costs money per
+ *   call, so only ever send this on a decline, and never on a read the phone
+ *   already answered. Its answers always come back `confident: false`.
+ *
+ * Pass `lastOdometer` with an escalation: it is what lets the server throw
+ * away a reading that can't belong to this vehicle.
+ */
+export function readOdometerReading(
+  imageDataUrl: string,
+  options: ServerReadOptions = {},
+): Promise<OdometerReadingResult> {
+  return apiPost<OdometerReadingResult>("/vehicles/read-odometer/", {
+    image: imageDataUrl,
+    escalate: options.escalate ?? false,
+    lastOdometer: options.lastOdometer,
+  });
 }
 
 /**

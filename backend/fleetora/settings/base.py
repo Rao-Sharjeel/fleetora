@@ -193,6 +193,28 @@ AWS_S3_FILE_OVERWRITE = False
 B2_BACKUP_BUCKET_NAME = env("B2_BACKUP_BUCKET_NAME", default="") or AWS_STORAGE_BUCKET_NAME
 B2_BACKUP_PREFIX = env("B2_BACKUP_PREFIX", default="db/")
 
+# --- Paid vision-model fallback for odometer reading -------------------------
+#
+# Off unless ODOMETER_AI_ENABLED is set. See fleet/ai_odometer.py for where it
+# sits in the reading chain: it is called only for a photo the phone's own OCR
+# declined, which is roughly 1 capture in 8, and never for one it read.
+#
+# ANTHROPIC_API_KEY is optional: left empty, the SDK resolves a credential from
+# the environment instead, which is how the eval harness runs against a
+# developer's `ant auth login` profile. A server sets it explicitly.
+#
+# Every call costs money and the endpoint that triggers it is reachable by any
+# paired gate phone, so ODOMETER_AI_DAILY_LIMIT is a hard per-tenant-per-day
+# ceiling. It is there to bound a retry loop or a stuck kiosk, not to ration
+# honest use — a busy gate makes a few dozen captures a day and declines a
+# handful of them. Set it to 0 to disable the ceiling.
+ODOMETER_AI_ENABLED = env.bool("ODOMETER_AI_ENABLED", default=False)
+ODOMETER_AI_API_KEY = env("ANTHROPIC_API_KEY", default="")
+ODOMETER_AI_MODEL = env("ODOMETER_AI_MODEL", default="claude-haiku-5-5")
+# Seconds. Past this the retake the guard would have done anyway is faster.
+ODOMETER_AI_TIMEOUT = env.float("ODOMETER_AI_TIMEOUT", default=25.0)
+ODOMETER_AI_DAILY_LIMIT = env.int("ODOMETER_AI_DAILY_LIMIT", default=200)
+
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 REST_FRAMEWORK = {

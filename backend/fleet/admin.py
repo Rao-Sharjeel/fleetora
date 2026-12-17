@@ -1,6 +1,7 @@
 from django.contrib import admin
 
 from fleet.models import (
+    AiOdometerUsage,
     Driver,
     FuelEntry,
     Guard,
@@ -44,6 +45,25 @@ class OdometerReadAdmin(admin.ModelAdmin):
     search_fields = ("vehicle__registration_number", "device_name", "reading")
     date_hierarchy = "captured_at"
     readonly_fields = tuple(field.name for field in OdometerRead._meta.fields)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(AiOdometerUsage)
+class AiOdometerUsageAdmin(admin.ModelAdmin):
+    """What the paid odometer reader has cost and bought, by day.
+
+    `calls` is money spent; `answered` is photos it rescued that the phone's
+    own reader had given up on. A day where those two diverge badly is the
+    signal to turn ODOMETER_AI_ENABLED back off.
+    """
+
+    list_display = ("day", "calls", "answered")
+    readonly_fields = ("day", "calls", "answered")
 
     def has_add_permission(self, request):
         return False

@@ -289,8 +289,36 @@ def tesseract_reading(img: Image.Image) -> Reading:
 
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format="JPEG", quality=92)
-    result = extract_odometer_reading(buf.getvalue())
+    try:
+        result = extract_odometer_reading(buf.getvalue())
+    except Exception:
+        # Tesseract is a system binary, and a machine that lacks it should
+        # still be able to score the readers that matter. This column is a
+        # baseline, not the subject.
+        return Reading(None, 0.0)
     return Reading(result.reading, 1.0 if result.confident else 0.0)
+
+
+def ai_reading(img: Image.Image, last_odometer: int | None) -> Reading:
+    """The paid vision-model fallback, scored on the same photos.
+
+    Costs real money per photo, which is why it is behind --ai. Only ever
+    called in production for a capture the on-device reader declined, so the
+    column to read is how it does on the `declined` rows — on the rest it is
+    being asked a question production never asks it.
+    """
+    import django
+
+    django.setup()
+    from fleet.ai_odometer import read_odometer_with_ai
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=92)
+    result = read_odometer_with_ai(buf.getvalue(), last_odometer=last_odometer)
+    # No confidence by design: a cloud read always goes to a person to confirm.
+    # A decline shows why in the cell rather than leaving it blank — on this
+    # set the reason is the most useful thing it produces.
+    return Reading(result.reading or f"({result.problem})", 0.0)
 
 
 def main() -> int:
@@ -304,7 +332,27 @@ def main() -> int:
         "of the truth (the kiosk knows the real one; this approximates it)",
     )
     parser.add_argument("--show-candidates", action="store_true", help="list every detected text line")
+    parser.add_argument(
+        "--ai",
+        action="store_true",
+        help="also score the paid vision-model fallback (backend/fleet/ai_odometer.py) "
+        "on the photos the on-device reader declined — what production actually "
+        "pays for. Spends money. Needs ODOMETER_AI_ENABLED=1 and a key.",
+    )
+    parser.add_argument(
+        "--ai-all",
+        action="store_true",
+        help="score the vision model on EVERY photo, not just the declines. More "
+        "expensive and not production-shaped, but the only way to see its own "
+        "hit rate and — the number that matters — whether it ever reads one wrong.",
+    )
+    parser.add_argument(
+        "--ai-model",
+        default=None,
+        help="override ODOMETER_AI_MODEL for this run, to compare models on the same photos",
+    )
     args = parser.parse_args()
+    want_ai = args.ai or args.ai_all
 
     images = sorted(
         p for p in args.folder.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".heic", ".webp"}
@@ -316,6 +364,34 @@ def main() -> int:
         print(f"Models missing at {MODELS} — run `npm install` first.")
         return 1
 
+    if want_ai:
+        import django
+
+        django.setup()
+        from django.conf import settings
+
+        from fleet.ai_odometer import ai_credentials_problem, ai_reading_available
+
+        if args.ai_model:
+            settings.ODOMETER_AI_MODEL = args.ai_model
+        if not ai_reading_available():
+            print(
+                "The vision reader is switched off. Re-run with ODOMETER_AI_ENABLED=1.\n"
+                "Nothing was called, so nothing was billed."
+            )
+            return 1
+        # Checked up front rather than discovered ten identical errors later,
+        # and before a single photo is sent.
+        problem = ai_credentials_problem()
+        if problem:
+            print(
+                f"No API credential resolves: {problem}\n\n"
+                "Either sign in (`ant auth login`) or put ANTHROPIC_API_KEY in\n"
+                "backend/.env, then run again. Nothing was billed."
+            )
+            return 1
+        print(f"Vision reader: {settings.ODOMETER_AI_MODEL} — this run spends money.")
+
     engine = Engine()
     rows = []
     for path in images:
@@ -326,12 +402,20 @@ def main() -> int:
 
         detected, candidates = engine.read_by_detection(img, last_odo)
         tess = tesseract_reading(img)
-        rows.append((path.name, truth, detected, tess, candidates))
+        # Only where production would pay for it: a photo the on-device reader
+        # declined. Scoring it on the ones already read would bill for an
+        # answer the gate never asks for.
+        ask_ai = args.ai_all or (args.ai and not detected.text)
+        ai = ai_reading(img, last_odo) if ask_ai else Reading(None, 0.0)
+        rows.append((path.name, truth, detected, tess, ai, candidates))
 
-    print(f"\n{'file':34} {'truth':9} {'detect+pick':12} {'conf':6} {'tesseract(full)':16}")
-    print("-" * 88)
+    ai_label = "ai(every photo)" if args.ai_all else "ai(on decline)"
+    ai_header = f" {ai_label:20}" if want_ai else ""
+    print(f"\n{'file':34} {'truth':9} {'detect+pick':12} {'conf':6} {'tesseract(full)':16}{ai_header}")
+    print("-" * (88 + (21 if want_ai else 0)))
     labelled = det_ok = tess_ok = det_wrong = 0
-    for name, truth, detected, tess, candidates in rows:
+    ai_asked = ai_ok = ai_wrong = 0
+    for name, truth, detected, tess, ai, candidates in rows:
         got = detected.text or "(declined)"
         if truth:
             labelled += 1
@@ -341,9 +425,15 @@ def main() -> int:
             mark = "OK" if detected.text == truth else ("WRONG" if detected.text else "declined")
         else:
             mark = "UNLABELLED"
+        if args.ai_all or (args.ai and not detected.text):
+            ai_asked += 1
+            if truth:
+                ai_ok += ai.text == truth
+                ai_wrong += bool(ai.text) and ai.text.isdigit() and ai.text != truth
+        ai_cell = f" {(ai.text or '-'):20}" if want_ai else ""
         print(
             f"{name[:33]:34} {(truth or '?'):9} {got:12} "
-            f"{detected.confidence:<6.2f} {(tess.text or '(none)'):16} {mark}"
+            f"{detected.confidence:<6.2f} {(tess.text or '(none)'):16}{ai_cell} {mark}"
         )
         if args.show_candidates:
             for c in sorted(candidates, key=lambda c: -c.confidence)[:8]:
@@ -354,6 +444,14 @@ def main() -> int:
         print(f"  detection+pick correct : {det_ok}/{labelled}")
         print(f"  ...wrong (not declined): {det_wrong}   <- the number that matters most")
         print(f"  tesseract on full photo: {tess_ok}/{labelled}")
+    if want_ai:
+        # The question the AI column answers: of the photos it was asked about,
+        # how many did it read, and did any come back wrong? One wrong number
+        # here is worse than all of the declines put together.
+        scope = "every photo" if args.ai_all else "declines only"
+        print(f"\nPaid reads ({scope}): {ai_asked}")
+        print(f"  read correctly         : {ai_ok}/{ai_asked}")
+        print(f"  ...wrong (not declined): {ai_wrong}   <- the number that matters most")
     return 0
 
 

@@ -26,7 +26,7 @@ export { getBuildId } from "./lib/build-info";
 export { useInstallPrompt } from "./hooks/use-install-prompt";
 
 export { decodeQr } from "./lib/barcode";
-export { toStoredJpeg, focusMetrics, FOCUS_FLOOR } from "./lib/frame-capture";
+export { toStoredJpeg, toReaderJpeg, READER_MAX_EDGE, focusMetrics, FOCUS_FLOOR } from "./lib/frame-capture";
 export {
   measureStillAlignment, mapPreviewRectByCoverage, STILL_ALIGNMENT_FLOOR,
 } from "./lib/frame-capture";
@@ -82,6 +82,7 @@ export type {
   CreateAlertPayload,
   OpenTripLookup,
   OdometerReadingResult,
+  ServerReadOptions,
   OdometerReadStage,
   OdometerReadOutcome,
   LogOdometerReadPayload,

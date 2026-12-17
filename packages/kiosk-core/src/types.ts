@@ -166,6 +166,29 @@ export interface FuelEntry extends CreateFuelEntryPayload {
 export interface OdometerReadingResult {
   reading: string | null;
   confident: boolean;
+  /** Which server-side reader answered. "ai" is the paid vision model, asked
+   * only about a photo the on-device reader declined, and it never answers
+   * `confident` — see backend/fleet/ai_odometer.py. */
+  reader?: "server" | "ai";
+  /** Why the AI reader declined ("none" when it didn't), for the trail. */
+  problem?: string;
+}
+
+/**
+ * Options for the server-side read. Both only matter to the AI reader.
+ *
+ * Named for its side of the wire because odometer-ocr.ts already owns
+ * `ReadOdometerOptions` for the on-device reader, and the two are unrelated:
+ * that one carries a crop region and exclusions, this one asks the server
+ * whether to escalate to the paid model.
+ */
+export interface ServerReadOptions {
+  /** Ask for the paid vision model instead of Tesseract. Set only when the
+   * on-device reader has already declined this photo. */
+  escalate?: boolean;
+  /** The vehicle's last recorded reading. Anything below it isn't this
+   * odometer, and the server enforces that rather than asking the model to. */
+  lastOdometer?: number;
 }
 
 export type OdometerReadStage = "gate_out" | "gate_in" | "fuel";
@@ -185,7 +208,7 @@ export interface LogOdometerReadPayload {
   /** Omitted when nothing was read. */
   reading?: number;
   outcome: OdometerReadOutcome;
-  reader: "on_device" | "server";
+  reader: "on_device" | "server" | "ai";
   confidence?: number;
   attempt: number;
   durationMs?: number;
