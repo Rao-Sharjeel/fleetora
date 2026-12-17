@@ -9,6 +9,7 @@ import type {
   Trip,
   PlannedTripLookup,
   CreateAlertPayload,
+  OpenTripLookup,
   OdometerReadingResult,
   LogOdometerReadPayload,
 } from "../types";
@@ -45,6 +46,12 @@ export function getDriverByCode(code: string): Promise<Driver | undefined> {
  * a driver step at all. See PlannedTripLookup for the three outcomes. */
 export function getPlannedTripForVehicle(vehicleId: string): Promise<PlannedTripLookup> {
   return apiGet<PlannedTripLookup>(`/trips/for-vehicle/?vehicle_id=${encodeURIComponent(vehicleId)}`);
+}
+
+/** Who a vehicle is currently out with — the entry gate's "is this the same
+ *  driver?" lookup. Returns `{ trip: null }` for a vehicle that is not out. */
+export function getOpenTripForVehicle(vehicleId: string): Promise<OpenTripLookup> {
+  return apiGet<OpenTripLookup>(`/trips/open-for-vehicle/?vehicle_id=${encodeURIComponent(vehicleId)}`);
 }
 
 export function createGateOut(payload: GateOutPayload): Promise<Trip> {

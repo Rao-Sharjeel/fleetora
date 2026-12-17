@@ -14,9 +14,11 @@ from audit.models import AuditLogEntry
 from common.models import FleetSettings
 from common.testing import TenantAPITestCase
 from fleet import schedules as schedule_engine
+from alerts.models import Alert
 from fleet.models import (
     Driver,
     FuelEntry,
+    Guard,
     OdometerIssue,
     OdometerRead,
     Trip,
@@ -1201,3 +1203,186 @@ class DisplacingRecurringTripsTests(TenantAPITestCase):
             entry for entry in response.data["entries"] if entry["source"] == "schedule"
         )
         self.assertEqual(occurrence["blocked_by"], "vehicle")
+
+
+class DriverSubstitutionTests(TenantAPITestCase):
+    """A guard letting a driver through who is not the one the trip named.
+
+    This exists because the Transport Incharge is not always reachable and the
+    assigned driver is not always well. The old behaviour — refuse, start over,
+    ask someone to re-plan — meant a vehicle that was needed sat at the gate.
+    So the exit is allowed, but only on the guard's explicit confirmation, and
+    it always leaves a trace: the trip records who was replaced, and an alert
+    goes to the dashboard naming the guard who allowed it.
+
+    The thing these tests are really protecting is that the confirmation flag
+    is the ONLY thing that opens the door, and that nothing it opens is silent.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.make_user("sub-incharge")
+        self.vehicle = Vehicle.objects.create(
+            registration_number="LEB-9001", company="Head Office", make="Toyota", model="Hilux",
+            year=2022, colour="White", fuel_type=Vehicle.FuelType.DIESEL,
+            expected_fuel_average_kmpl=10, current_odometer=50000,
+        )
+        self.assigned = Driver.objects.create(
+            name="Ali Raza", company_id_code="SUB-CODE-1", cnic="12345-1234567-1", mobile="0300-1111111",
+            licence_number="LHR-101", licence_category="LTV", licence_expiry="2030-01-01", department="Sales",
+        )
+        self.substitute = Driver.objects.create(
+            name="Bilal Khan", company_id_code="SUB-CODE-2", cnic="12345-1234567-2", mobile="0300-2222222",
+            licence_number="LHR-102", licence_category="LTV", licence_expiry="2030-01-01", department="Sales",
+        )
+        self.guard = Guard.objects.create(
+            guard_id="G-77", name="Imran Shah", company_id_code="SUB-GUARD-1",
+            cnic="12345-1234567-9", mobile="0300-9999999", guard_type="Security",
+        )
+        self.trip = Trip.objects.create(
+            vehicle=self.vehicle, driver=self.assigned, purpose="Client visit", destination="Shah Alam",
+            requested_by="Accounts", department="Sales", planned_out_time=timezone.now(),
+            status=Trip.Status.PLANNED, created_by=self.admin,
+        )
+
+    def gate_out(self, driver, **extra):
+        payload = {
+            "vehicleId": str(self.vehicle.id),
+            "driverId": str(driver.id),
+            "guardId": str(self.guard.id),
+            "odometerOut": 50100,
+        }
+        payload.update(extra)
+        return self.as_user(self.admin).post("/api/trips/gate-out/", payload, format="json")
+
+    def gate_in(self, **extra):
+        payload = {"odometerIn": 50200, "returnCondition": "ok"}
+        payload.update(extra)
+        return self.as_user(self.admin).post(
+            f"/api/vehicles/{self.vehicle.id}/gate-in/", payload, format="json"
+        )
+
+    # --- exit -------------------------------------------------------------
+
+    def test_a_different_driver_is_still_refused_without_confirmation(self):
+        """The default is unchanged: no flag, no exit. This is the guard rail
+        the whole feature rests on, so it is asserted first."""
+        response = self.gate_out(self.substitute)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("assigned to", str(response.data))
+        self.trip.refresh_from_db()
+        self.assertEqual(self.trip.status, Trip.Status.PLANNED)
+        self.assertEqual(Alert.objects.count(), 0)
+
+    def test_a_confirmed_substitution_lets_the_vehicle_out(self):
+        response = self.gate_out(self.substitute, driverSubstitutionConfirmed=True)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.trip.refresh_from_db()
+        # The substitute becomes the trip's driver, so every km, fuel entry and
+        # report downstream credits the person who actually drove.
+        self.assertEqual(self.trip.driver_id, self.substitute.id)
+        self.assertEqual(self.trip.assigned_driver_id, self.assigned.id)
+        self.assertEqual(self.trip.status, Trip.Status.OPEN)
+
+    def test_a_confirmed_substitution_raises_a_dashboard_alert(self):
+        self.gate_out(self.substitute, driverSubstitutionConfirmed=True)
+        alert = Alert.objects.get()
+        self.assertEqual(alert.type, Alert.AlertType.GATE_EXCEPTION)
+        self.assertEqual(alert.severity, Alert.Severity.WARNING)
+        self.assertEqual(alert.vehicle_id, self.vehicle.id)
+        # Everyone who matters is named: the vehicle, both drivers, the guard.
+        self.assertIn("Bilal Khan", alert.message)
+        self.assertIn("Ali Raza", alert.message)
+        self.assertIn("Imran Shah", alert.message)
+        self.assertIn("LEB-9001", alert.message)
+
+    def test_an_ordinary_exit_raises_no_alert(self):
+        response = self.gate_out(self.assigned)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.trip.refresh_from_db()
+        self.assertIsNone(self.trip.assigned_driver_id)
+        self.assertEqual(Alert.objects.count(), 0)
+
+    def test_an_inactive_driver_cannot_be_substituted_in(self):
+        self.substitute.status = Driver.Status.INACTIVE
+        self.substitute.save(update_fields=["status"])
+        response = self.gate_out(self.substitute, driverSubstitutionConfirmed=True)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("not an active driver", str(response.data))
+
+    def test_a_driver_already_out_cannot_be_substituted_in(self):
+        """The guard at this gate has no way of knowing the substitute left
+        another gate an hour ago, so the API has to be the one that knows."""
+        other_vehicle = Vehicle.objects.create(
+            registration_number="LEB-9002", company="Head Office", make="Honda", model="Civic",
+            year=2023, colour="Black", fuel_type=Vehicle.FuelType.PETROL,
+            expected_fuel_average_kmpl=12, current_odometer=1000,
+        )
+        Trip.objects.create(
+            vehicle=other_vehicle, driver=self.substitute, purpose="Other", destination="Other",
+            requested_by="Accounts", department="Sales", planned_out_time=timezone.now(),
+            status=Trip.Status.OPEN, created_by=self.admin,
+        )
+        response = self.gate_out(self.substitute, driverSubstitutionConfirmed=True)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("already out", str(response.data))
+
+    # --- entry ------------------------------------------------------------
+
+    def test_the_entry_gate_can_look_up_who_took_the_vehicle(self):
+        self.gate_out(self.substitute, driverSubstitutionConfirmed=True)
+        response = self.as_user(self.admin).get(
+            f"/api/trips/open-for-vehicle/?vehicle_id={self.vehicle.id}"
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        # The substitute, not the originally assigned driver: this is the name
+        # the entry gate compares the returning driver against.
+        self.assertEqual(response.data["trip"]["driver_name"], "Bilal Khan")
+
+    def test_open_for_vehicle_is_null_for_a_vehicle_that_is_in(self):
+        response = self.as_user(self.admin).get(
+            f"/api/trips/open-for-vehicle/?vehicle_id={self.vehicle.id}"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.data["trip"])
+
+    def test_a_different_driver_returning_is_refused_without_confirmation(self):
+        self.gate_out(self.assigned)
+        response = self.gate_in(driverId=str(self.substitute.id), guardId=str(self.guard.id))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("left with", str(response.data))
+        self.trip.refresh_from_db()
+        self.assertEqual(self.trip.status, Trip.Status.OPEN)
+
+    def test_a_confirmed_different_driver_may_return_the_vehicle(self):
+        self.gate_out(self.assigned)
+        response = self.gate_in(
+            driverId=str(self.substitute.id),
+            guardId=str(self.guard.id),
+            driverSubstitutionConfirmed=True,
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.trip.refresh_from_db()
+        self.assertEqual(self.trip.status, Trip.Status.COMPLETED)
+        self.assertEqual(self.trip.returned_driver_id, self.substitute.id)
+        # The trip still belongs to whoever drove it out.
+        self.assertEqual(self.trip.driver_id, self.assigned.id)
+        alert = Alert.objects.get()
+        self.assertIn("returned", alert.message)
+        self.assertIn("Imran Shah", alert.message)
+
+    def test_the_same_driver_returning_is_unremarkable(self):
+        self.gate_out(self.assigned)
+        response = self.gate_in(driverId=str(self.assigned.id), guardId=str(self.guard.id))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.trip.refresh_from_db()
+        self.assertIsNone(self.trip.returned_driver_id)
+        self.assertEqual(Alert.objects.count(), 0)
+
+    def test_entry_without_a_driver_still_works(self):
+        """The admin app's own Gate-In screen has no card scanner and sends no
+        driver. That must keep working, or resolving a stuck trip from the desk
+        becomes impossible."""
+        self.gate_out(self.assigned)
+        response = self.gate_in()
+        self.assertEqual(response.status_code, 200, response.data)

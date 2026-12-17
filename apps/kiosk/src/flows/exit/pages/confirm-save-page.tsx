@@ -13,6 +13,7 @@ export function ConfirmSavePage() {
   const odometerAttempts = useExitSession((s) => s.odometerAttempts);
   const odometerLiveMs = useExitSession((s) => s.odometerLiveMs);
   const odometerPhotoReads = useExitSession((s) => s.odometerPhotoReads);
+  const substitutionConfirmed = useExitSession((s) => s.substitutionConfirmed);
   const setTrip = useExitSession((s) => s.setTrip);
   const reset = useExitSession((s) => s.reset);
   const [busy, setBusy] = useState(false);
@@ -32,6 +33,10 @@ export function ConfirmSavePage() {
         vehicleId: vehicle.id,
         driverId: driver.id,
         guardId: guard.id,
+        // Only ever true because this guard slid to confirm it on
+        // DRIVER_SUBSTITUTION. The backend treats a mismatch without this as
+        // a hard block, so it cannot be reached by accident or by replay.
+        ...(substitutionConfirmed ? { driverSubstitutionConfirmed: true } : {}),
         // Either a reading or a photo goes up, never both: an unreadable
         // odometer is recorded as absent and resolved by an admin.
         ...(odometerIssuePhoto
@@ -67,9 +72,15 @@ export function ConfirmSavePage() {
       <h1 className="text-lg font-semibold">Confirm & Save Exit Record</h1>
       <p className="text-sm text-kiosk-muted">Please review the details before saving the exit record.</p>
       {error && <p className="rounded-lg bg-kiosk-danger/10 p-2 text-center text-sm text-kiosk-danger">{error}</p>}
+      {substitutionConfirmed && (
+        <p className="rounded-lg border border-kiosk-warning/40 bg-kiosk-warning/10 p-2 text-center text-sm text-kiosk-warning">
+          You allowed a different driver. The Transport Incharge will be notified.
+        </p>
+      )}
       <div className="flex flex-col divide-y divide-kiosk-border rounded-2xl border border-kiosk-border bg-kiosk-panel">
         <Row label="Guard" value={`${guard.name} (${guard.guardId})`} />
         <Row label="Driver" value={`${driver.name} (${driver.employeeId})`} />
+        {substitutionConfirmed && <Row label="In place of" value={plan.driverName} />}
         <Row label="Vehicle No." value={vehicle.registrationNumber} />
         <Row label="Purpose" value={plan.purpose} />
         <Row label="Destination" value={plan.destination} />

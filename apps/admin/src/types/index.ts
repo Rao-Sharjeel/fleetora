@@ -171,8 +171,16 @@ export interface Trip {
   tripNumber: string;
   vehicleId: string;
   vehicleRegistrationNumber: string;
+  /** Whoever actually drove. After a gate substitution this is the
+   * substitute, not the driver the plan originally named. */
   driverId: string;
   driverName: string;
+  /** Set only when a guard let a different driver take the vehicle out: who
+   * the plan had assigned. `driverName` is then the person who really went. */
+  assignedDriverName?: string | null;
+  /** Set only when someone other than the driver who left brought the vehicle
+   * back. The trip stays attributed to whoever drove it out. */
+  returnedDriverName?: string | null;
   guardId?: string;
   purpose: string;
   destination: string;

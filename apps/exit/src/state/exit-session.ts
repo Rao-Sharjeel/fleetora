@@ -12,7 +12,7 @@ export type ExitStep =
   | "PLAN_EXPIRED_BLOCKED"
   | "TRIP_FOUND"
   | "SCAN_DRIVER"
-  | "DRIVER_MISMATCH_BLOCKED"
+  | "DRIVER_SUBSTITUTION"
   | "DRIVER_IDENTIFIED"
   | "CAPTURE_ODOMETER"
   | "REPORT_ODOMETER"
@@ -31,9 +31,16 @@ interface ExitSessionState {
   plan?: Trip;
   driver?: Driver;
   driverCapturedAt?: string;
-  /** A driver who scanned successfully but isn't the one on the plan — kept
-   * only to show their name on the blocked screen. */
-  mismatchDriver?: Driver;
+  /** A driver who scanned successfully but isn't the one the plan named.
+   * Held while the guard decides whether to allow the substitution; on
+   * confirmation they become `driver` and the plan's driver is reported to
+   * the backend as the one replaced. */
+  substituteDriver?: Driver;
+  /** True once the guard has slid to confirm that they are knowingly letting
+   * a different driver leave. Sent with the gate-out call — the backend
+   * refuses the mismatch without it — and it is what makes the dashboard
+   * alert appear against this guard's name. */
+  substitutionConfirmed: boolean;
   odometerPhoto?: string;
   odometerGuess: string;
   /** False when the OCR wasn't sure — the reading screen asks the operator to
@@ -63,6 +70,9 @@ interface ExitSessionState {
   setPlan: (plan: Trip) => void;
   setDriver: (driver: Driver) => void;
   setDriverMismatch: (driver: Driver) => void;
+  /** The guard's own decision, taken at the gate, to allow the scanned driver
+   * out in place of the assigned one. */
+  confirmDriverSubstitution: () => void;
   setOdometerCapture: (photo: string, odometerGuess: string, confident: boolean, uncertain?: number[]) => void;
   countOdometerAttempt: () => void;
   addOdometerUsage: (usage: { liveMs: number; photoReads: number }) => void;
@@ -85,13 +95,25 @@ export const useExitSession = create<ExitSessionState>((set) => ({
   odometerAttempts: 0,
   odometerLiveMs: 0,
   odometerPhotoReads: 0,
+  substitutionConfirmed: false,
 
   setStep: (step) => set({ step }),
   setGuard: (guard) => set({ guard, guardCapturedAt: new Date().toISOString(), step: "GUARD_IDENTIFIED" }),
   setVehicle: (vehicle) => set({ vehicle }),
   setPlan: (plan) => set({ plan, step: "TRIP_FOUND" }),
   setDriver: (driver) => set({ driver, driverCapturedAt: new Date().toISOString(), step: "DRIVER_IDENTIFIED" }),
-  setDriverMismatch: (mismatchDriver) => set({ mismatchDriver, step: "DRIVER_MISMATCH_BLOCKED" }),
+  setDriverMismatch: (substituteDriver) => set({ substituteDriver, step: "DRIVER_SUBSTITUTION" }),
+  // The substitute becomes the trip's driver from here on, so every later
+  // screen, the odometer capture and the saved record all name the person who
+  // is actually taking the vehicle out. `plan.driverName` still holds who was
+  // assigned, which is what the confirmation screen and the alert quote.
+  confirmDriverSubstitution: () =>
+    set((s) => ({
+      driver: s.substituteDriver,
+      driverCapturedAt: new Date().toISOString(),
+      substitutionConfirmed: true,
+      step: "DRIVER_IDENTIFIED",
+    })),
   setOdometerCapture: (odometerPhoto, odometerGuess, odometerConfident, odometerUncertain = []) =>
     set({ odometerPhoto, odometerGuess, odometerConfident, odometerUncertain }),
   countOdometerAttempt: () => set((s) => ({ odometerAttempts: s.odometerAttempts + 1 })),
@@ -114,7 +136,8 @@ export const useExitSession = create<ExitSessionState>((set) => ({
       plan: undefined,
       driver: undefined,
       driverCapturedAt: undefined,
-      mismatchDriver: undefined,
+      substituteDriver: undefined,
+      substitutionConfirmed: false,
       odometerPhoto: undefined,
       odometerGuess: "",
       odometerConfident: true,

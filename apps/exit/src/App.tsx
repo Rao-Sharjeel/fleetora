@@ -10,7 +10,7 @@ import { NoPlanBlockedPage } from "@/pages/no-plan-blocked-page";
 import { PlanExpiredBlockedPage } from "@/pages/plan-expired-blocked-page";
 import { TripFoundPage } from "@/pages/trip-found-page";
 import { ScanDriverPage } from "@/pages/scan-driver-page";
-import { DriverMismatchBlockedPage } from "@/pages/driver-mismatch-blocked-page";
+import { DriverSubstitutionPage } from "@/pages/driver-substitution-page";
 import { DriverIdentifiedPage } from "@/pages/driver-identified-page";
 import { CaptureOdometerPage } from "@/pages/capture-odometer-page";
 import { ReportOdometerPage } from "@/pages/report-odometer-page";
@@ -18,7 +18,9 @@ import { ReadingExtractedPage } from "@/pages/reading-extracted-page";
 import { ConfirmSavePage } from "@/pages/confirm-save-page";
 import { RecordSavedPage } from "@/pages/record-saved-page";
 
-// Guard → Vehicle → (plan lookup) → Driver (must match the plan) → Odometer → Confirm.
+// Guard → Vehicle → (plan lookup) → Driver → Odometer → Confirm.
+// A driver other than the one the plan named is not turned away: the guard may
+// allow the substitution on DRIVER_SUBSTITUTION, which raises a dashboard alert.
 // A trip's who/why/where are decided by the Transport Incharge before this app
 // ever sees it (apps/admin's Trip Register) — the gate only confirms a plan
 // that already exists, never originates one. See fleet.serializers.TripPlanSerializer.
@@ -33,7 +35,7 @@ const STEP_PAGES: Record<ExitStep, () => ReactElement | null> = {
   PLAN_EXPIRED_BLOCKED: PlanExpiredBlockedPage,
   TRIP_FOUND: TripFoundPage,
   SCAN_DRIVER: ScanDriverPage,
-  DRIVER_MISMATCH_BLOCKED: DriverMismatchBlockedPage,
+  DRIVER_SUBSTITUTION: DriverSubstitutionPage,
   DRIVER_IDENTIFIED: DriverIdentifiedPage,
   CAPTURE_ODOMETER: CaptureOdometerPage,
   REPORT_ODOMETER: ReportOdometerPage,

@@ -41,7 +41,27 @@ export function TripRegisterPage() {
   const columns: ColumnDef<Trip>[] = [
     { accessorKey: "tripNumber", header: "Trip #" },
     { accessorKey: "vehicleRegistrationNumber", header: "Vehicle" },
-    { accessorKey: "driverName", header: "Driver" },
+    {
+      accessorKey: "driverName",
+      header: "Driver",
+      // A substitution is shown here, next to the name, rather than only in
+      // the alerts list: the alert is how you find out, this is how you still
+      // see it when reading the trip back a month later.
+      cell: ({ row }) => {
+        const trip = row.original;
+        return (
+          <div className="flex flex-col">
+            <span>{trip.driverName}</span>
+            {trip.assignedDriverName && (
+              <span className="text-xs text-warning">in place of {trip.assignedDriverName}</span>
+            )}
+            {trip.returnedDriverName && (
+              <span className="text-xs text-warning">returned by {trip.returnedDriverName}</span>
+            )}
+          </div>
+        );
+      },
+    },
     { accessorKey: "purpose", header: "Purpose" },
     { accessorKey: "destination", header: "Destination" },
     {

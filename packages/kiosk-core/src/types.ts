@@ -59,6 +59,9 @@ export interface GateOutPayload {
    *  alone stopped describing that when the live reader arrived. */
   odometerIssueLiveSeconds?: number;
   odometerIssuePhotoReads?: number;
+  /** The guard's explicit agreement to let a driver other than the assigned
+   * one leave. Without it the backend still refuses the mismatch outright. */
+  driverSubstitutionConfirmed?: boolean;
 }
 
 export type TripStatus = "planned" | "open" | "completed" | "cancelled";
@@ -68,8 +71,15 @@ export interface Trip {
   tripNumber: string;
   vehicleId: string;
   vehicleRegistrationNumber: string;
+  /** Whoever actually drove — the substitute, after a gate substitution. */
   driverId: string;
   driverName: string;
+  /** Non-null only when a guard let a different driver leave: who the plan
+   * had named. `driverName` is then the person who really went. */
+  assignedDriverName?: string | null;
+  /** Non-null only when someone other than the driver who left brought the
+   * vehicle back. */
+  returnedDriverName?: string | null;
   purpose: string;
   destination: string;
   status: TripStatus;
@@ -88,6 +98,13 @@ export interface Trip {
 
 /** The gate's answer to "is this vehicle authorized to leave right now?" —
  * see GET /trips/for-vehicle/ (fleet.views.TripViewSet.for_vehicle). */
+export interface OpenTripLookup {
+  /** The trip this vehicle is currently out on, or null if it is not out.
+   * The entry gate reads it to learn who took the vehicle, so it can tell
+   * the guard when a different person is returning it. */
+  trip: Trip | null;
+}
+
 export interface PlannedTripLookup {
   trip: Trip | null;
   /** True when a plan exists for this vehicle but its date has passed — lets
@@ -110,6 +127,11 @@ export interface GateInPayload {
   odometerIssuePhotoReads?: number;
   returnCondition: ReturnCondition;
   remarks?: string;
+  /** Who is bringing the vehicle back, and the guard on duty. Checked against
+   * the driver who actually left; a mismatch needs the confirmation below. */
+  driverId?: string;
+  guardId?: string;
+  driverSubstitutionConfirmed?: boolean;
 }
 
 export interface CreateFuelEntryPayload {

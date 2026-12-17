@@ -20,7 +20,7 @@ export function AlertsPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader title="Alerts & Notifications" description="Maintenance, tyre, document and fuel-exception alerts." />
+      <PageHeader title="Alerts & Notifications" description="Maintenance, tyre, document, fuel and gate exceptions — including drivers a guard allowed through in place of the assigned one." />
       {isLoading ? (
         <CardGridSkeleton layout="stack" count={5} lines={2} />
       ) : alerts.length === 0 ? (

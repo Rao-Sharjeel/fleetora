@@ -11,6 +11,7 @@ from rest_framework.response import Response
 
 from accounts.access import PermissionRulesMixin, any_of, can_read, crud_rules
 from common.models import FleetSettings
+from alerts.models import Alert
 from audit.models import AuditLogEntry
 from accounts.models import KioskDevice
 from fleet.models import (
@@ -83,6 +84,36 @@ def _displace_for(trip: Trip, blockers, user) -> None:
 GATE_ANY = ("gate.exit", "gate.entry", "gate.fuel")
 # A gate device or a staff member doing gate work — see accounts.access.
 KIOSK_OR_GATE = any_of(*GATE_ANY, kiosk=True)
+
+
+def _raise_driver_substitution_alert(*, vehicle, trip, expected, actual, guard, stage: str) -> None:
+    """Records, for the dashboard, that a guard let a driver through who was
+    not the one the trip called for.
+
+    Deliberately an ordinary Alert row over the existing REST API rather than
+    anything pushed: the Transport Incharge reads this when they next open the
+    dashboard, which is the whole point — the exception outlives the shift it
+    happened on. `gate_exception` is the type the alerts screen already groups
+    these under.
+
+    Called from inside the gate transaction, so an alert exists for every
+    substitution that was actually recorded, and for no substitution that was
+    not. Severity is `warning`, not `critical`: the guard followed a procedure
+    that exists, and the vehicle movement itself is legitimate.
+    """
+    who = f"{guard.name} ({guard.guard_id})" if guard is not None else "an unidentified guard"
+    expected_name = expected.name if expected is not None else "the assigned driver"
+    Alert.objects.create(
+        type=Alert.AlertType.GATE_EXCEPTION,
+        severity=Alert.Severity.WARNING,
+        message=(
+            f"Driver substitution — {vehicle.registration_number} ({trip.trip_number}) {stage} "
+            f"with {actual.name} ({actual.employee_id}) in place of {expected_name}. "
+            f"Allowed at the gate by {who}."
+        ),
+        vehicle=vehicle,
+        driver=actual,
+    )
 
 
 class VehicleViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
@@ -234,7 +265,23 @@ class VehicleViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
             trip.remarks = data.get("remarks") or trip.remarks
             if isinstance(request.auth, KioskDevice):
                 trip.kiosk_device = request.auth
+            # Someone other than the driver who left brought it back, and the
+            # guard confirmed it. `trip.driver` is deliberately left alone —
+            # the trip belongs to whoever drove it out.
+            returning = data.get("returning_driver")
+            if returning is not None:
+                trip.returned_driver = returning
             trip.save()
+
+            if returning is not None:
+                _raise_driver_substitution_alert(
+                    vehicle=vehicle,
+                    trip=trip,
+                    expected=trip.driver,
+                    actual=returning,
+                    guard=data.get("entry_guard"),
+                    stage="returned",
+                )
 
             vehicle.status = (
                 Vehicle.Status.AVAILABLE
@@ -271,7 +318,14 @@ class DriverViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         try:
             return super().destroy(request, *args, **kwargs)
         except ProtectedError:
-            trip_count = driver.trips.count()
+            # Not just `trips`: a driver can also be PROTECTed by trips they
+            # were assigned but did not drive (a gate substitution), or that
+            # they brought back for someone else. Counting only `trips` here
+            # would report "0 trip(s) on record" on a delete the database had
+            # just refused.
+            trip_count = (
+                driver.trips.count() + driver.substituted_trips.count() + driver.returned_trips.count()
+            )
             # {"detail": ...} rather than a bare string: ValidationError("...") renders
             # as a top-level ["..."] array, which the frontend's error-message
             # extraction (expecting {"detail": ...} or {"field": ["..."]}) doesn't
@@ -312,7 +366,9 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
     create/update don't use TripSerializer for input — see its docstring.
     """
 
-    queryset = Trip.objects.select_related("vehicle", "driver", "guard", "created_by").order_by(
+    queryset = Trip.objects.select_related(
+        "vehicle", "driver", "assigned_driver", "returned_driver", "guard", "created_by"
+    ).order_by(
         "-planned_out_time", "-out_time"
     )
     serializer_class = TripSerializer
@@ -327,6 +383,7 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         cancel=any_of("trips.edit"),
         gate_out=any_of("gate.exit", kiosk="exit"),
         for_vehicle=KIOSK_OR_GATE,
+        open_for_vehicle=KIOSK_OR_GATE,
         calendar=can_read("trips"),
     )
 
@@ -398,6 +455,26 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         trip.cancel_reason = request.data.get("reason", "")
         trip.save(update_fields=["status", "cancelled_at", "cancel_reason"])
         return Response(TripSerializer(trip).data)
+
+    @action(detail=False, methods=["get"], url_path="open-for-vehicle")
+    def open_for_vehicle(self, request):
+        """The open trip a vehicle is currently out on, if any — the entry
+        gate's "who took this vehicle out?" lookup, read-only.
+
+        The entry kiosk needs this before the driver scan so it can tell the
+        guard that the person in front of them is not the one who left. Exit
+        has for_vehicle below for the same purpose; entry had no equivalent
+        because until now it never checked the driver at all.
+        """
+        vehicle_id = request.query_params.get("vehicle_id")
+        if not vehicle_id:
+            raise ValidationError({"vehicle_id": "Required."})
+        trip = (
+            Trip.objects.select_related("vehicle", "driver", "assigned_driver")
+            .filter(vehicle_id=vehicle_id, status=Trip.Status.OPEN)
+            .first()
+        )
+        return Response({"trip": TripSerializer(trip).data if trip else None})
 
     @action(detail=False, methods=["get"], url_path="for-vehicle")
     def for_vehicle(self, request):
@@ -563,7 +640,41 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
             # request.auth is the KioskDevice when a gate tablet called; None
             # when a staff member confirmed it from the admin app.
             trip.kiosk_device = request.auth if isinstance(request.auth, KioskDevice) else None
-            trip.save(update_fields=["guard", "out_time", "odometer_out", "status", "kiosk_device"])
+
+            # A guard-confirmed substitution. The plan's driver moves aside into
+            # assigned_driver and `driver` becomes whoever is actually taking the
+            # vehicle out, so nothing downstream has to learn an exception.
+            # GateOutSerializer has already established that this was confirmed,
+            # that the substitute is active, and that they are not out elsewhere.
+            substitute = data.get("substitute_driver")
+            if substitute is not None:
+                trip.assigned_driver = trip.driver
+                trip.driver = substitute
+
+            trip.save(
+                update_fields=[
+                    "guard",
+                    "out_time",
+                    "odometer_out",
+                    "status",
+                    "kiosk_device",
+                    "driver",
+                    "assigned_driver",
+                ]
+            )
+
+            if substitute is not None:
+                # Inside the same transaction as the trip opening: a gate that
+                # loses signal half-way cannot produce a vehicle that left with
+                # an unassigned driver and no alert to show for it.
+                _raise_driver_substitution_alert(
+                    vehicle=vehicle,
+                    trip=trip,
+                    expected=trip.assigned_driver,
+                    actual=substitute,
+                    guard=trip.guard,
+                    stage="left",
+                )
 
             vehicle.status = Vehicle.Status.OUTSIDE
             if data.get("odometer_out") is not None:

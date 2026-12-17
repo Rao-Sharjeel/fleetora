@@ -2,6 +2,7 @@ export { configureKiosk, getKioskConfig, ODOMETER_ATTEMPT_LIMIT } from "./config
 export type { KioskApp } from "./config";
 
 export { KioskShell, PrimaryButton, SecondaryButton } from "./components/kiosk-shell";
+export { SlideToConfirm } from "./components/slide-to-confirm";
 export { CameraView } from "./components/camera-view";
 export type { CaptureDiagnostics, CaptureInfo, LockedRegion } from "./components/camera-view";
 export { PersonCard } from "./components/person-card";
@@ -54,6 +55,7 @@ export {
   completeGateIn,
   createFuelEntry,
   createAlert,
+  getOpenTripForVehicle,
   readOdometerReading,
   logOdometerRead,
   getKioskDeviceSelf,
@@ -78,6 +80,7 @@ export type {
   AlertType,
   AlertSeverity,
   CreateAlertPayload,
+  OpenTripLookup,
   OdometerReadingResult,
   OdometerReadStage,
   OdometerReadOutcome,

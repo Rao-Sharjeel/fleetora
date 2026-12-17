@@ -317,7 +317,26 @@ class Trip(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     trip_number = models.CharField(max_length=30, unique=True, editable=False)
     vehicle = models.ForeignKey(Vehicle, on_delete=models.PROTECT, related_name="trips")
+    # Whoever actually drove. Normally the driver the Transport Incharge
+    # assigned; after a gate substitution (see `assigned_driver`) it is the
+    # person who really took the vehicle out, so every km total, fuel entry
+    # and incident credits the driver who was there rather than the one named
+    # on a plan they never fulfilled.
     driver = models.ForeignKey(Driver, on_delete=models.PROTECT, related_name="trips")
+    # Set only when a guard let a different driver leave with the vehicle,
+    # holding the driver the plan had named. Null on an ordinary trip — its
+    # presence IS the record that a substitution happened, which is what the
+    # dashboard alert points back at.
+    assigned_driver = models.ForeignKey(
+        Driver, null=True, blank=True, on_delete=models.PROTECT, related_name="substituted_trips"
+    )
+    # Set only when the person who brought the vehicle back was not the one
+    # who left in it. Same rule: null means nothing unusual happened. `driver`
+    # is deliberately NOT rewritten here — the trip is attributed to whoever
+    # drove it out, and this records the hand-over on the road.
+    returned_driver = models.ForeignKey(
+        Driver, null=True, blank=True, on_delete=models.PROTECT, related_name="returned_trips"
+    )
     guard = models.ForeignKey(Guard, null=True, blank=True, on_delete=models.SET_NULL, related_name="trips")
     purpose = models.CharField(max_length=120)
     destination = models.CharField(max_length=120)

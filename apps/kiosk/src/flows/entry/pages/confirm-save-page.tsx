@@ -17,6 +17,8 @@ export function ConfirmSavePage() {
   const odometerAttempts = useEntrySession((s) => s.odometerAttempts);
   const odometerLiveMs = useEntrySession((s) => s.odometerLiveMs);
   const odometerPhotoReads = useEntrySession((s) => s.odometerPhotoReads);
+  const openTrip = useEntrySession((s) => s.openTrip);
+  const substitutionConfirmed = useEntrySession((s) => s.substitutionConfirmed);
   const returnCondition = useEntrySession((s) => s.returnCondition);
   const remarks = useEntrySession((s) => s.remarks);
   const setTrip = useEntrySession((s) => s.setTrip);
@@ -27,12 +29,20 @@ export function ConfirmSavePage() {
   if (!guard || !driver || !vehicle) return null;
 
   async function handleConfirm() {
-    if (!vehicle) return;
+    if (!vehicle || !driver || !guard) return;
     setBusy(true);
     setError(null);
     try {
       const trip = await completeGateIn({
         vehicleId: vehicle.id,
+        // Who is returning it, and the guard on duty — until now entry sent
+        // neither, so a vehicle could come back with anyone at the wheel and
+        // the record would not show it.
+        driverId: driver.id,
+        guardId: guard.id,
+        // Only ever true because this guard slid to confirm it. Without it the
+        // backend refuses a returning driver who is not the one who left.
+        ...(substitutionConfirmed ? { driverSubstitutionConfirmed: true } : {}),
         // Either a reading or a photo goes up, never both: an unreadable
         // odometer is recorded as absent and resolved by an admin.
         ...(odometerIssuePhoto
@@ -70,9 +80,15 @@ export function ConfirmSavePage() {
       <h1 className="text-lg font-semibold">Confirm & Save Entry Record</h1>
       <p className="text-sm text-kiosk-muted">Please review the details before saving the entry record.</p>
       {error && <p className="rounded-lg bg-kiosk-danger/10 p-2 text-center text-sm text-kiosk-danger">{error}</p>}
+      {substitutionConfirmed && (
+        <p className="rounded-lg border border-kiosk-warning/40 bg-kiosk-warning/10 p-2 text-center text-sm text-kiosk-warning">
+          A different driver is returning this vehicle. The Transport Incharge will be notified.
+        </p>
+      )}
       <div className="flex flex-col divide-y divide-kiosk-border rounded-2xl border border-kiosk-border bg-kiosk-panel">
         <Row label="Guard" value={`${guard.name} (${guard.guardId})`} />
         <Row label="Driver" value={`${driver.name} (${driver.employeeId})`} />
+        {substitutionConfirmed && <Row label="Left with" value={openTrip?.driverName ?? "—"} />}
         <Row label="Vehicle No." value={vehicle.registrationNumber} />
         <Row
           label="Closing Odometer"

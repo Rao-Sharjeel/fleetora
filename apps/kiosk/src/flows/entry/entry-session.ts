@@ -12,6 +12,7 @@ export type EntryStep =
   | "REPORT_ODOMETER"
   | "READING_EXTRACTED"
   | "NO_OPEN_TRIP_BLOCKED"
+  | "DRIVER_SUBSTITUTION"
   | "RETURN_CONDITION"
   | "CONFIRM_SAVE"
   | "RECORD_SAVED";
@@ -48,11 +49,24 @@ interface EntrySessionState {
   returnCondition: ReturnCondition;
   remarks: string;
   trip?: Trip;
+  /** The open trip this vehicle is out on, read right after the vehicle scan.
+   * Entry needs it for one reason: `openTrip.driverName` is who actually left,
+   * which is who must bring the vehicle back. */
+  openTrip?: Trip;
+  /** Scanned at the gate but not the driver who left — held while the guard
+   * decides whether to accept the hand-over. */
+  substituteDriver?: Driver;
+  /** True once the guard has slid to confirm they accept a different driver
+   * returning the vehicle. Sent with gate-in; raises a dashboard alert. */
+  substitutionConfirmed: boolean;
 
   setStep: (step: EntryStep) => void;
   setGuard: (guard: Guard) => void;
   setDriver: (driver: Driver) => void;
+  setDriverMismatch: (driver: Driver) => void;
+  confirmDriverSubstitution: () => void;
   setVehicle: (vehicle: Vehicle) => void;
+  setOpenTrip: (trip: Trip | undefined) => void;
   setOdometerCapture: (photo: string, odometerGuess: string, confident: boolean, uncertain?: number[]) => void;
   countOdometerAttempt: () => void;
   addOdometerUsage: (usage: { liveMs: number; photoReads: number }) => void;
@@ -75,11 +89,24 @@ export const useEntrySession = create<EntrySessionState>((set) => ({
   odometerPhotoReads: 0,
   returnCondition: "ok",
   remarks: "",
+  substitutionConfirmed: false,
 
   setStep: (step) => set({ step }),
   setGuard: (guard) => set({ guard, guardCapturedAt: new Date().toISOString(), step: "GUARD_IDENTIFIED" }),
   setDriver: (driver) => set({ driver, driverCapturedAt: new Date().toISOString(), step: "DRIVER_IDENTIFIED" }),
+  setDriverMismatch: (substituteDriver) => set({ substituteDriver, step: "DRIVER_SUBSTITUTION" }),
+  // The person in front of the guard becomes this session's driver, so the
+  // record names who actually returned the vehicle. The trip stays attributed
+  // to whoever drove it out — see Trip.returned_driver.
+  confirmDriverSubstitution: () =>
+    set((s) => ({
+      driver: s.substituteDriver,
+      driverCapturedAt: new Date().toISOString(),
+      substitutionConfirmed: true,
+      step: "DRIVER_IDENTIFIED",
+    })),
   setVehicle: (vehicle) => set({ vehicle }),
+  setOpenTrip: (openTrip) => set({ openTrip }),
   setOdometerCapture: (odometerPhoto, odometerGuess, odometerConfident, odometerUncertain = []) =>
     set({ odometerPhoto, odometerGuess, odometerConfident, odometerUncertain }),
   countOdometerAttempt: () => set((s) => ({ odometerAttempts: s.odometerAttempts + 1 })),
@@ -102,6 +129,9 @@ export const useEntrySession = create<EntrySessionState>((set) => ({
       driver: undefined,
       driverCapturedAt: undefined,
       vehicle: undefined,
+      openTrip: undefined,
+      substituteDriver: undefined,
+      substitutionConfirmed: false,
       odometerPhoto: undefined,
       odometerGuess: "",
       odometerConfident: true,

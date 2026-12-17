@@ -10,6 +10,7 @@ import { CaptureOdometerPage } from "@/flows/entry/pages/capture-odometer-page";
 import { ReportOdometerPage } from "@/flows/entry/pages/report-odometer-page";
 import { ReadingExtractedPage } from "@/flows/entry/pages/reading-extracted-page";
 import { NoOpenTripBlockedPage } from "@/flows/entry/pages/no-open-trip-blocked-page";
+import { DriverSubstitutionPage } from "@/flows/entry/pages/driver-substitution-page";
 import { ReturnConditionPage } from "@/flows/entry/pages/return-condition-page";
 import { ConfirmSavePage } from "@/flows/entry/pages/confirm-save-page";
 import { RecordSavedPage } from "@/flows/entry/pages/record-saved-page";
@@ -37,6 +38,7 @@ const STEP_PAGES: Record<EntryStep, () => ReactElement | null> = {
   REPORT_ODOMETER: ReportOdometerPage,
   READING_EXTRACTED: ReadingExtractedPage,
   NO_OPEN_TRIP_BLOCKED: NoOpenTripBlockedPage,
+  DRIVER_SUBSTITUTION: DriverSubstitutionPage,
   RETURN_CONDITION: ReturnConditionPage,
   CONFIRM_SAVE: ConfirmSavePage,
   RECORD_SAVED: RecordSavedPage,

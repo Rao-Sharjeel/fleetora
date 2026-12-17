@@ -10,16 +10,17 @@ export function ScanDriverPage() {
   return (
     <ScanIdCardScreen<Driver>
       title="Scan Driver ID Card"
-      subtitle="Confirm the driver named on the trip — please scan their Fleetora ID card."
+      subtitle="Scan the Fleetora ID card of the driver taking this vehicle out."
       notFoundMessage="Driver ID not recognized. Please try again."
       resolve={async (code) => {
         const driver = await getDriverByCode(code);
         return driver && driver.status === "active" ? driver : undefined;
       }}
       onResolved={(driver) => {
-        // The trip only ever opens with the driver the Transport Incharge
-        // planned it for — a different (even valid, active) driver is a
-        // blocked exit, not a swap made from the gate.
+        // A driver other than the one the Transport Incharge planned for is
+        // not turned away — the guard is asked to take responsibility for the
+        // substitution on the next screen, and the dashboard is told. What the
+        // gate still cannot do is change the plan itself.
         if (plan && driver.id !== plan.driverId) {
           setDriverMismatch(driver);
           return;

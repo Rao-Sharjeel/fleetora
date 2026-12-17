@@ -279,6 +279,12 @@ class TripSerializer(serializers.ModelSerializer):
     # "assigned to X" without wanting a second round trip just for a name.
     driver_name = serializers.SerializerMethodField()
     vehicle_registration_number = serializers.SerializerMethodField()
+    # Both null on an ordinary trip. Non-null means a guard let someone other
+    # than the expected driver through — assigned_driver_name is who the plan
+    # named (driver_name is then the substitute who actually drove), and
+    # returned_driver_name is who brought it back when that was someone else.
+    assigned_driver_name = serializers.SerializerMethodField()
+    returned_driver_name = serializers.SerializerMethodField()
 
     class Meta:
         model = Trip
@@ -289,6 +295,8 @@ class TripSerializer(serializers.ModelSerializer):
             "vehicle_registration_number",
             "driver_id",
             "driver_name",
+            "assigned_driver_name",
+            "returned_driver_name",
             "guard_id",
             "purpose",
             "destination",
@@ -343,6 +351,12 @@ class TripSerializer(serializers.ModelSerializer):
 
     def get_driver_name(self, obj: Trip) -> str:
         return obj.driver.name
+
+    def get_assigned_driver_name(self, obj: Trip) -> str | None:
+        return obj.assigned_driver.name if obj.assigned_driver_id else None
+
+    def get_returned_driver_name(self, obj: Trip) -> str | None:
+        return obj.returned_driver.name if obj.returned_driver_id else None
 
     def get_vehicle_registration_number(self, obj: Trip) -> str:
         return obj.vehicle.registration_number
@@ -526,6 +540,11 @@ class GateOutSerializer(serializers.Serializer):
     # What the guard did before giving up. See OdometerIssue.live_seconds.
     odometer_issue_live_seconds = serializers.IntegerField(min_value=0, required=False, default=0)
     odometer_issue_photo_reads = serializers.IntegerField(min_value=0, required=False, default=0)
+    # The guard's own confirmation that they are knowingly letting a driver
+    # other than the assigned one leave. Without it a mismatch is still a hard
+    # block, exactly as before — this flag is the only thing that opens that
+    # door, and it is never defaulted true.
+    driver_substitution_confirmed = serializers.BooleanField(required=False, default=False)
 
     def validate(self, attrs):
         try:
@@ -566,10 +585,41 @@ class GateOutSerializer(serializers.Serializer):
                 {"vehicle_id": "No trip is authorized for this vehicle. Ask the Transport Incharge to plan one."}
             )
 
+        # A driver other than the assigned one may leave, but only when the
+        # guard has explicitly confirmed it at the gate. The substitution is
+        # applied by the caller (TripViewSet.gate_out), not here, so that
+        # rewriting the trip and raising the dashboard alert happen inside one
+        # transaction — a gate that loses signal can never open a trip whose
+        # alert went missing.
         if str(trip.driver_id) != str(attrs["driver_id"]):
-            raise serializers.ValidationError(
-                {"driver_id": f"This trip is assigned to {trip.driver.name}, not the scanned driver."}
+            if not attrs.get("driver_substitution_confirmed"):
+                raise serializers.ValidationError(
+                    {"driver_id": f"This trip is assigned to {trip.driver.name}, not the scanned driver."}
+                )
+            substitute = Driver.objects.filter(id=attrs["driver_id"]).first()
+            if substitute is None:
+                raise serializers.ValidationError({"driver_id": "Driver not found."})
+            if substitute.status != Driver.Status.ACTIVE:
+                raise serializers.ValidationError(
+                    {"driver_id": f"{substitute.name} is not an active driver and cannot take a vehicle out."}
+                )
+            # One person cannot be driving two vehicles at once. The guard at
+            # this gate has no way of knowing the substitute already left
+            # another gate, so the check has to live here.
+            open_elsewhere = (
+                Trip.objects.filter(driver=substitute, status=Trip.Status.OPEN)
+                .exclude(pk=trip.pk)
+                .select_related("vehicle")
+                .first()
             )
+            if open_elsewhere is not None:
+                raise serializers.ValidationError(
+                    {
+                        "driver_id": f"{substitute.name} is already out with "
+                        f"{open_elsewhere.vehicle.registration_number} and has not returned."
+                    }
+                )
+            attrs["substitute_driver"] = substitute
 
         odometer = attrs.get("odometer_out")
         if odometer is None:
@@ -600,12 +650,40 @@ class GateInSerializer(serializers.Serializer):
     odometer_issue_photo_reads = serializers.IntegerField(min_value=0, required=False, default=0)
     return_condition = serializers.ChoiceField(choices=Trip.ReturnCondition.choices)
     remarks = serializers.CharField(required=False, allow_blank=True, default="")
+    # Who is bringing the vehicle back. Optional so that an older gate build
+    # (or the admin app's own Gate-In screen, which has no scanner) keeps
+    # working unchanged; when it IS sent, it is checked against the driver who
+    # actually left.
+    driver_id = serializers.UUIDField(required=False, allow_null=True)
+    # The guard's confirmation that the returning driver is knowingly a
+    # different person — mirrors GateOutSerializer's own flag.
+    driver_substitution_confirmed = serializers.BooleanField(required=False, default=False)
+    # The guard on duty at entry. Trip.guard already holds the guard who
+    # released the vehicle at exit and is not overwritten, so this is carried
+    # for one purpose: naming the right person in a substitution alert.
+    guard_id = serializers.UUIDField(required=False, allow_null=True)
 
     def validate(self, attrs):
         vehicle = self.context["vehicle"]
         trip = Trip.objects.select_for_update().filter(vehicle=vehicle, status=Trip.Status.OPEN).first()
         if not trip:
             raise serializers.ValidationError("No open trip found for this vehicle.")
+
+        # Whoever left must be the one who returns. A hand-over on the road is
+        # allowed, but only as a deliberate, recorded act by the guard — never
+        # silently. A vehicle is never refused entry over this once confirmed:
+        # leaving it stranded outside the gate helps nobody.
+        driver_id = attrs.get("driver_id")
+        if driver_id is not None and str(driver_id) != str(trip.driver_id):
+            if not attrs.get("driver_substitution_confirmed"):
+                raise serializers.ValidationError(
+                    {"driver_id": f"{vehicle.registration_number} left with {trip.driver.name}, not the scanned driver."}
+                )
+            returning = Driver.objects.filter(id=driver_id).first()
+            if returning is None:
+                raise serializers.ValidationError({"driver_id": "Driver not found."})
+            attrs["returning_driver"] = returning
+            attrs["entry_guard"] = Guard.objects.filter(id=attrs["guard_id"]).first() if attrs.get("guard_id") else None
         odometer = attrs.get("odometer_in")
         if odometer is None:
             if not attrs.get("odometer_issue_photo"):
