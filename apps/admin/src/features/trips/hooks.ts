@@ -1,6 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  addTripStops,
   cancelTripPlan,
+  deleteTripStop,
+  reorderTripStops,
+  updateTripStop,
   completeGateIn,
   createGateOut,
   getPlannedTripForVehicle,
@@ -12,6 +16,7 @@ import {
   type GateInPayload,
   type GateOutPayload,
   type TripPlanPayload,
+  type TripStopInput,
 } from "@/services/trips.service";
 
 export function useTrips() {
@@ -81,6 +86,44 @@ export function useGateIn() {
   const invalidate = useInvalidateFleetData();
   return useMutation({
     mutationFn: (payload: GateInPayload) => completeGateIn(payload),
+    onSuccess: invalidate,
+  });
+}
+
+/** Stops are nested on the trip, so every change invalidates the trip queries
+ *  and the itinerary re-reads itself — there is no separate stops cache to
+ *  keep in step. */
+export function useAddTripStops() {
+  const invalidate = useInvalidateFleetData();
+  return useMutation({
+    mutationFn: ({ tripId, stops }: { tripId: string; stops: TripStopInput[] }) =>
+      addTripStops(tripId, stops),
+    onSuccess: invalidate,
+  });
+}
+
+export function useUpdateTripStop() {
+  const invalidate = useInvalidateFleetData();
+  return useMutation({
+    mutationFn: ({ tripId, stopId, patch }: { tripId: string; stopId: string; patch: { name?: string; note?: string } }) =>
+      updateTripStop(tripId, stopId, patch),
+    onSuccess: invalidate,
+  });
+}
+
+export function useDeleteTripStop() {
+  const invalidate = useInvalidateFleetData();
+  return useMutation({
+    mutationFn: ({ tripId, stopId }: { tripId: string; stopId: string }) => deleteTripStop(tripId, stopId),
+    onSuccess: invalidate,
+  });
+}
+
+export function useReorderTripStops() {
+  const invalidate = useInvalidateFleetData();
+  return useMutation({
+    mutationFn: ({ tripId, stopIds }: { tripId: string; stopIds: string[] }) =>
+      reorderTripStops(tripId, stopIds),
     onSuccess: invalidate,
   });
 }

@@ -6,7 +6,9 @@ from zoneinfo import ZoneInfo
 
 from PIL import Image
 
+from django.db import connection
 from django.test import SimpleTestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from accounts.models import KioskDevice, Permission, User
@@ -24,6 +26,7 @@ from fleet.models import (
     Trip,
     TripSchedule,
     TripScheduleException,
+    TripStop,
     Vehicle,
 )
 from fleet.services import choose_reading
@@ -1386,3 +1389,252 @@ class DriverSubstitutionTests(TenantAPITestCase):
         self.gate_out(self.assigned)
         response = self.gate_in()
         self.assertEqual(response.status_code, 200, response.data)
+
+
+class TripStopTests(TenantAPITestCase):
+    """Stops on a trip's itinerary, added before departure or after it.
+
+    The point of this feature is the "after it" case: a trip cannot be edited
+    once the vehicle has left (TripViewSet.update refuses it), which used to
+    mean an extra pickup asked for mid-trip either went unrecorded or forced a
+    cancel-and-re-plan of a journey already under way. Stops have their own
+    window, and only stops do — the rest of the trip stays locked.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.make_user("stops-incharge")
+        self.vehicle = Vehicle.objects.create(
+            registration_number="LEC-3001", company="Head Office", make="Toyota", model="Hilux",
+            year=2022, colour="White", fuel_type=Vehicle.FuelType.DIESEL,
+            expected_fuel_average_kmpl=10, current_odometer=50000,
+        )
+        self.driver = Driver.objects.create(
+            name="Ali Raza", company_id_code="STOP-CODE-1", cnic="12345-1234567-1", mobile="0300-1111111",
+            licence_number="LHR-201", licence_category="LTV", licence_expiry="2030-01-01", department="Sales",
+        )
+        self.trip = Trip.objects.create(
+            vehicle=self.vehicle, driver=self.driver, purpose="Client visit", destination="Shah Alam",
+            requested_by="Accounts", department="Sales", planned_out_time=timezone.now(),
+            status=Trip.Status.PLANNED, created_by=self.admin,
+        )
+
+    def add_stop(self, **payload):
+        return self.as_user(self.admin).post(
+            f"/api/trips/{self.trip.id}/stops/", payload, format="json"
+        )
+
+    def test_a_stop_can_be_added_to_a_planned_trip(self):
+        response = self.add_stop(name="Gulberg warehouse", note="Collect two pallets")
+        self.assertEqual(response.status_code, 201, response.data)
+        stop = self.trip.stops.get()
+        self.assertEqual(stop.name, "Gulberg warehouse")
+        self.assertEqual(stop.note, "Collect two pallets")
+        self.assertEqual(stop.created_by_id, self.admin.id)
+
+    def test_a_stop_can_be_added_after_the_vehicle_has_left(self):
+        """The whole reason this exists. The trip itself is uneditable here."""
+        self.trip.status = Trip.Status.OPEN
+        self.trip.out_time = timezone.now()
+        self.trip.save(update_fields=["status", "out_time"])
+
+        response = self.add_stop(name="Model Town pickup")
+        self.assertEqual(response.status_code, 201, response.data)
+
+        # ...while the trip itself still refuses to be edited at all.
+        edit = self.as_user(self.admin).patch(
+            f"/api/trips/{self.trip.id}/", {"destination": "Somewhere else"}, format="json"
+        )
+        self.assertEqual(edit.status_code, 400)
+        self.assertIn("already left the gate", str(edit.data))
+
+    def test_a_stop_added_after_departure_is_marked_as_such(self):
+        self.trip.status = Trip.Status.OPEN
+        self.trip.out_time = timezone.now() - timedelta(hours=1)
+        self.trip.save(update_fields=["status", "out_time"])
+        response = self.add_stop(name="Model Town pickup")
+        self.assertTrue(response.data[0]["added_after_departure"])
+
+    def test_a_stop_planned_before_departure_is_not_marked(self):
+        response = self.add_stop(name="Gulberg warehouse")
+        self.assertFalse(response.data[0]["added_after_departure"])
+
+    def test_adding_a_stop_mid_trip_is_audited(self):
+        """A trip that has left was authorized as it stood, so extending it
+        afterwards leaves a line in the audit log. Planning one does not."""
+        self.add_stop(name="Planned from the start")
+        self.assertEqual(AuditLogEntry.objects.count(), 0)
+
+        self.trip.status = Trip.Status.OPEN
+        self.trip.out_time = timezone.now()
+        self.trip.save(update_fields=["status", "out_time"])
+        self.add_stop(name="Asked for later")
+
+        entry = AuditLogEntry.objects.get()
+        self.assertIn(self.trip.trip_number, entry.transaction)
+        self.assertIn("Asked for later", entry.new_value)
+
+    def test_a_finished_trip_is_closed_to_stops(self):
+        self.trip.status = Trip.Status.COMPLETED
+        self.trip.save(update_fields=["status"])
+        response = self.add_stop(name="Too late")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("no longer change", str(response.data))
+
+    def test_a_cancelled_trip_is_closed_to_stops(self):
+        self.trip.status = Trip.Status.CANCELLED
+        self.trip.save(update_fields=["status"])
+        self.assertEqual(self.add_stop(name="Too late").status_code, 400)
+
+    def test_stops_are_numbered_in_the_order_they_arrive(self):
+        for name in ("First", "Second", "Third"):
+            self.assertEqual(self.add_stop(name=name).status_code, 201)
+        self.assertEqual(
+            [s.name for s in self.trip.stops.all()], ["First", "Second", "Third"]
+        )
+        self.assertEqual([s.position for s in self.trip.stops.all()], [0, 1, 2])
+
+    def test_a_caller_cannot_choose_its_own_position(self):
+        """Position is assigned server-side on create, so two people adding a
+        stop at once cannot both claim the same number."""
+        self.add_stop(name="First")
+        response = self.add_stop(name="Jumping the queue", position=0)
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data[0]["position"], 1)
+
+    def test_several_stops_can_be_added_in_one_call(self):
+        response = self.as_user(self.admin).post(
+            f"/api/trips/{self.trip.id}/stops/",
+            [{"name": "One"}, {"name": "Two"}],
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.trip.stops.count(), 2)
+
+    def test_a_trip_can_be_planned_with_its_stops_in_one_request(self):
+        """So the Plan Trip dialog cannot leave a trip behind with half an
+        itinerary if a second call fails."""
+        payload = {
+            "vehicleId": str(self.vehicle.id),
+            "driverId": str(self.driver.id),
+            "purpose": "Delivery run",
+            "destination": "Gulberg",
+            "requestedBy": "Accounts",
+            "department": "Sales",
+            "plannedOutTime": (timezone.now() + timedelta(days=1)).isoformat(),
+            "stops": [{"name": "Warehouse", "note": "Load first"}, {"name": "Depot"}],
+        }
+        response = self.as_user(self.admin).post("/api/trips/", payload, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual([s["name"] for s in response.data["stops"]], ["Warehouse", "Depot"])
+
+    def test_editing_a_plan_leaves_its_stops_alone(self):
+        """A PATCH that omits stops is not a request to clear the itinerary."""
+        self.add_stop(name="Gulberg warehouse")
+        response = self.as_user(self.admin).patch(
+            f"/api/trips/{self.trip.id}/", {"destination": "Karachi"}, format="json"
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.trip.stops.count(), 1)
+
+    def test_a_stop_can_be_renamed(self):
+        self.add_stop(name="First")
+        second = self.add_stop(name="Second").data[0]
+        response = self.as_user(self.admin).patch(
+            f"/api/trips/{self.trip.id}/stops/{second['id']}/",
+            {"name": "Second, renamed"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["name"], "Second, renamed")
+        # Renaming does not move it.
+        self.assertEqual([s.name for s in self.trip.stops.all()], ["First", "Second, renamed"])
+
+    def test_the_itinerary_can_be_reordered_wholesale(self):
+        first = self.add_stop(name="First").data[0]
+        second = self.add_stop(name="Second").data[0]
+        third = self.add_stop(name="Third").data[0]
+        response = self.as_user(self.admin).post(
+            f"/api/trips/{self.trip.id}/stops-order/",
+            {"stopIds": [third["id"], first["id"], second["id"]]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([s.name for s in self.trip.stops.all()], ["Third", "First", "Second"])
+        # Positions are rewritten from zero, never left with gaps or ties.
+        self.assertEqual([s.position for s in self.trip.stops.all()], [0, 1, 2])
+
+    def test_a_partial_reorder_is_refused(self):
+        """Omitting a stop would leave it wherever it happened to be, which is
+        how an itinerary ends up in an order nobody chose."""
+        first = self.add_stop(name="First").data[0]
+        self.add_stop(name="Second")
+        response = self.as_user(self.admin).post(
+            f"/api/trips/{self.trip.id}/stops-order/", {"stopIds": [first["id"]]}, format="json"
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("exactly once", str(response.data))
+
+    def test_a_reorder_cannot_smuggle_in_another_trips_stop(self):
+        other = Trip.objects.create(
+            vehicle=self.vehicle, driver=self.driver, purpose="Other", destination="Other",
+            requested_by="Accounts", department="Sales", planned_out_time=timezone.now(),
+            status=Trip.Status.PLANNED, created_by=self.admin,
+        )
+        theirs = TripStop.objects.create(trip=other, position=0, name="Theirs")
+        self.add_stop(name="Mine")
+        response = self.as_user(self.admin).post(
+            f"/api/trips/{self.trip.id}/stops-order/", {"stopIds": [str(theirs.id)]}, format="json"
+        )
+        self.assertEqual(response.status_code, 400)
+        theirs.refresh_from_db()
+        self.assertEqual(theirs.trip_id, other.id)
+
+    def test_a_stop_can_be_removed(self):
+        stop = self.add_stop(name="Dropped").data[0]
+        response = self.as_user(self.admin).delete(f"/api/trips/{self.trip.id}/stops/{stop['id']}/")
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(self.trip.stops.count(), 0)
+
+    def test_a_stop_from_another_trip_cannot_be_touched_through_this_one(self):
+        other = Trip.objects.create(
+            vehicle=self.vehicle, driver=self.driver, purpose="Other", destination="Other",
+            requested_by="Accounts", department="Sales", planned_out_time=timezone.now(),
+            status=Trip.Status.PLANNED, created_by=self.admin,
+        )
+        stop = TripStop.objects.create(trip=other, position=0, name="Theirs")
+        response = self.as_user(self.admin).delete(f"/api/trips/{self.trip.id}/stops/{stop.id}/")
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(TripStop.objects.filter(pk=stop.pk).exists())
+
+    def test_stops_are_read_back_on_the_trip_itself(self):
+        """Nesting is the read path, so anyone who may read a trip sees its
+        stops without needing trips.edit."""
+        self.add_stop(name="Gulberg warehouse", note="Two pallets")
+        response = self.as_user(self.admin).get(f"/api/trips/{self.trip.id}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["stops"][0]["name"], "Gulberg warehouse")
+        self.assertEqual(response.data["stops"][0]["added_by_name"], self.admin.name)
+
+    def test_listing_trips_does_not_cost_a_query_per_stop(self):
+        """Stops are nested on every trip read, so without prefetching the
+        list would fire a query per stop. Prefetching costs a fixed couple of
+        queries; what matters is that the count does not grow with the
+        itinerary, so this measures one stop against five.
+        """
+        client = self.as_user(self.admin)
+        self.add_stop(name="One")
+        client.get("/api/trips/")  # warm anything cached per-connection
+
+        with CaptureQueriesContext(connection) as one_stop:
+            client.get("/api/trips/")
+
+        for name in ("Two", "Three", "Four", "Five"):
+            self.assertEqual(self.add_stop(name=name).status_code, 201)
+
+        with CaptureQueriesContext(connection) as five_stops:
+            response = client.get("/api/trips/")
+        # The stops really are in the response — otherwise this would pass by
+        # measuring a payload with nothing in it.
+        self.assertEqual(len(response.data["results"][0]["stops"]), 5)
+        self.assertEqual(len(five_stops), len(one_stop))

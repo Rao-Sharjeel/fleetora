@@ -410,6 +410,60 @@ class Trip(models.Model):
         return self.trip_number
 
 
+class TripStop(models.Model):
+    """A place the vehicle is to call at on the way, beyond the destination.
+
+    Exists because a trip's itinerary is not always known when it is planned:
+    the Transport Incharge authorizes a run to Gulberg, and an hour later a
+    department asks for a pickup on the way. Before this, the only options were
+    to leave it unrecorded or to cancel and re-plan a trip that had already
+    left the gate.
+
+    Stops carry no gate meaning at all. Nothing at either gate checks them, no
+    exit or entry depends on them, and they do not change the destination the
+    trip was authorized for — they are the record of where the vehicle was
+    asked to go. That is deliberate: a guard cannot be asked to verify an
+    itinerary they have no way of confirming.
+
+    Attached to the trip rather than to the schedule, so a recurring run's
+    one-off detour does not quietly become part of every future occurrence.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    trip = models.ForeignKey(Trip, on_delete=models.CASCADE, related_name="stops")
+    #: Order along the route, lowest first. Not unique per trip: inserting a
+    #: stop between two others is a routine edit, and a unique constraint would
+    #: force a rewrite of every following row to do it.
+    position = models.PositiveSmallIntegerField(default=0)
+    #: Free text, like Trip.destination — a place as the office says it
+    #: ("Gulberg warehouse"), not an entry in a managed location list.
+    name = models.CharField(max_length=120)
+    #: What happens there, when it is worth saying. Often empty.
+    note = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    #: Who added it. Null for a stop added by something other than a logged-in
+    #: user, and for any stop that predates this column.
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+
+    class Meta:
+        ordering = ["position", "created_at"]
+
+    @property
+    def added_after_departure(self) -> bool:
+        """Whether this stop was added to a trip that had already left.
+
+        Derived rather than stored: the trip's own out_time already holds the
+        answer, and a flag set at write time would go stale the moment a stop
+        was added to a plan that then left the gate.
+        """
+        return self.trip.out_time is not None and self.created_at > self.trip.out_time
+
+    def __str__(self) -> str:
+        return f"{self.trip.trip_number} stop {self.position}: {self.name}"
+
+
 class OdometerIssue(models.Model):
     """An odometer a guard could not get read, raised for an admin to resolve.
 

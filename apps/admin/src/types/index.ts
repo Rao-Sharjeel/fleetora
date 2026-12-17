@@ -166,6 +166,19 @@ export type TripStatus = "planned" | "open" | "completed" | "cancelled";
 export type TripDurationStatus = "normal" | "expected_soon" | "overdue";
 export type ReturnCondition = "ok" | "maintenance_required" | "damage_incident";
 
+export interface TripStop {
+  id: string;
+  /** Order along the route, lowest first. Assigned by the server. */
+  position: number;
+  name: string;
+  note: string;
+  createdAt: string;
+  /** True when the stop was added to a trip that had already left the gate —
+   * a detour authorized after the fact, not part of the original plan. */
+  addedAfterDeparture: boolean;
+  addedByName: string;
+}
+
 export interface Trip {
   id: string;
   tripNumber: string;
@@ -182,6 +195,10 @@ export interface Trip {
    * back. The trip stays attributed to whoever drove it out. */
   returnedDriverName?: string | null;
   guardId?: string;
+  /** Places the vehicle was asked to call at, in order. Empty on most trips.
+   * Read-only here — stops are written through their own endpoints, because
+   * one may be added long after the trip itself can no longer be edited. */
+  stops: TripStop[];
   purpose: string;
   destination: string;
   requestedBy: string;

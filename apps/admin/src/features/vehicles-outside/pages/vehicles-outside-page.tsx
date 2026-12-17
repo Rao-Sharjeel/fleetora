@@ -5,6 +5,8 @@ import { CardGridSkeleton } from "@/components/shared/card-grid-skeleton";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { useOpenTrips } from "@/features/trips/hooks";
+import { TripStopsDialog } from "@/features/trips/components/trip-stops-dialog";
+import { useCan } from "@/hooks/use-session";
 import { useVehicles } from "@/features/vehicles/hooks";
 import { useDrivers } from "@/features/drivers/hooks";
 import { formatDuration } from "@/services/trips.service";
@@ -14,6 +16,8 @@ export function VehiclesOutsidePage() {
   const { data: trips = [], isLoading } = useOpenTrips();
   const { data: vehicles = [] } = useVehicles();
   const { data: drivers = [] } = useDrivers();
+  const can = useCan();
+  const canEdit = can("trips.edit");
 
   // Re-render every 30s so "Duration" keeps climbing without a manual refresh.
   const [, forceTick] = useState(0);
@@ -49,7 +53,19 @@ export function VehiclesOutsidePage() {
                     <span>{trip.purpose}</span>
                     <span>{trip.destination}</span>
                   </div>
-                  <p className="text-sm font-medium">{formatDuration(trip.outTime!)} elapsed</p>
+                  {(trip.stops ?? []).length > 0 && (
+                    <p className="text-xs text-muted-foreground">
+                      via {(trip.stops ?? []).map((stop) => stop.name).join(" → ")}
+                    </p>
+                  )}
+                  <div className="flex items-center justify-between">
+                    <p className="text-sm font-medium">{formatDuration(trip.outTime!)} elapsed</p>
+                    {/* This is the screen the office is on when a department
+                        rings about a pickup for a vehicle already out, so the
+                        itinerary is editable from here and not only from the
+                        Trip Register. */}
+                    {canEdit && <TripStopsDialog trip={trip} />}
+                  </div>
                 </CardContent>
               </Card>
             );

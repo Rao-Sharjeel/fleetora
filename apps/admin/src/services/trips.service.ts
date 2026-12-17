@@ -1,5 +1,5 @@
-import type { Trip, ReturnCondition } from "@/types";
-import { apiGet, apiList, apiPatch, apiPost } from "@/lib/api-client";
+import type { Trip, TripStop, ReturnCondition } from "@/types";
+import { apiDelete, apiGet, apiList, apiPatch, apiPost } from "@/lib/api-client";
 
 export async function listTrips(): Promise<Trip[]> {
   return apiList<Trip>("/trips/"); // backend orders planned-first, then most recent
@@ -44,6 +44,14 @@ export interface TripPlanPayload {
    * are displacing and has confirmed. The backend refuses the clash outright
    * without it, so this is never a quiet default. */
   displaceSchedules?: boolean;
+  /** Stops known at planning time. Sent with the trip rather than in a second
+   * call, so a failure can't leave a saved trip holding half its itinerary. */
+  stops?: TripStopInput[];
+}
+
+export interface TripStopInput {
+  name: string;
+  note?: string;
 }
 
 /** Authorizes a vehicle+driver combination ahead of the gate — the Transport
@@ -96,4 +104,35 @@ export function formatDuration(fromIso: string, toIso?: string): string {
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
   return `${hours}h ${minutes}m`;
+}
+
+/** Adds one or more stops to a trip's itinerary.
+ *
+ * Deliberately not part of updateTripPlan: a trip can't be edited at all once
+ * the vehicle has left (the backend refuses it), and adding a stop mid-trip is
+ * the main thing this is for — a department asking for a pickup an hour after
+ * departure. Only the itinerary has that wider window; vehicle, driver and
+ * purpose stay locked at departure.
+ */
+export async function addTripStops(tripId: string, stops: TripStopInput[]): Promise<TripStop[]> {
+  return apiPost<TripStop[]>(`/trips/${tripId}/stops/`, stops);
+}
+
+export async function updateTripStop(
+  tripId: string,
+  stopId: string,
+  patch: { name?: string; note?: string },
+): Promise<TripStop> {
+  return apiPatch<TripStop>(`/trips/${tripId}/stops/${stopId}/`, patch);
+}
+
+export async function deleteTripStop(tripId: string, stopId: string): Promise<void> {
+  return apiDelete(`/trips/${tripId}/stops/${stopId}/`);
+}
+
+/** Sets the whole order at once. The backend refuses a partial list: an
+ *  itinerary only means anything as a sequence, and moving one stop at a time
+ *  can leave two claiming the same place. */
+export async function reorderTripStops(tripId: string, stopIds: string[]): Promise<TripStop[]> {
+  return apiPost<TripStop[]>(`/trips/${tripId}/stops-order/`, { stopIds });
 }

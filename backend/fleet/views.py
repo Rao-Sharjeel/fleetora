@@ -1,7 +1,7 @@
 from datetime import date as date_cls, datetime, time, timedelta
 
 from django.db import transaction
-from django.db.models import ProtectedError, Q
+from django.db.models import Max, ProtectedError, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import mixins, viewsets
@@ -22,6 +22,7 @@ from fleet.models import (
     OdometerRead,
     Trip,
     TripSchedule,
+    TripStop,
     TripScheduleException,
     Vehicle,
 )
@@ -44,6 +45,8 @@ from fleet.serializers import (
     TripScheduleSerializer,
     TripSchedulePreviewSerializer,
     TripSerializer,
+    TripStopInputSerializer,
+    TripStopSerializer,
     VehicleListSerializer,
     VehicleSerializer,
 )
@@ -84,6 +87,31 @@ def _displace_for(trip: Trip, blockers, user) -> None:
 GATE_ANY = ("gate.exit", "gate.entry", "gate.fuel")
 # A gate device or a staff member doing gate work — see accounts.access.
 KIOSK_OR_GATE = any_of(*GATE_ANY, kiosk=True)
+
+
+def _append_stops(trip: Trip, stops, user) -> list:
+    """Adds stops to the end of a trip's itinerary, numbering them in order.
+
+    The caller may send a position, but it is advisory: positions are assigned
+    here from the trip's current highest, so two people adding a stop at once
+    cannot both claim the same number and leave the list ambiguous.
+    """
+    if not stops:
+        return []
+    highest = trip.stops.aggregate(Max("position"))["position__max"]
+    nxt = (highest if highest is not None else -1) + 1
+    created = []
+    for index, stop in enumerate(stops):
+        created.append(
+            TripStop.objects.create(
+                trip=trip,
+                position=nxt + index,
+                name=stop["name"],
+                note=stop.get("note", ""),
+                created_by=user,
+            )
+        )
+    return created
 
 
 def _raise_driver_substitution_alert(*, vehicle, trip, expected, actual, guard, stage: str) -> None:
@@ -366,10 +394,16 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
     create/update don't use TripSerializer for input — see its docstring.
     """
 
-    queryset = Trip.objects.select_related(
-        "vehicle", "driver", "assigned_driver", "returned_driver", "guard", "created_by"
-    ).order_by(
-        "-planned_out_time", "-out_time"
+    queryset = (
+        Trip.objects.select_related(
+            "vehicle", "driver", "assigned_driver", "returned_driver", "guard", "created_by"
+        )
+        # Stops are nested on every trip read, so the list view would otherwise
+        # fire one query per trip for them.
+        .prefetch_related("stops", "stops__created_by")
+        .order_by(
+            "-planned_out_time", "-out_time"
+        )
     )
     serializer_class = TripSerializer
     filterset_fields = ["status", "vehicle_id", "driver_id"]
@@ -384,6 +418,12 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         gate_out=any_of("gate.exit", kiosk="exit"),
         for_vehicle=KIOSK_OR_GATE,
         open_for_vehicle=KIOSK_OR_GATE,
+        # Adding a stop is editing the trip's itinerary, so it takes the same
+        # permission as editing the trip — and is refused to the gate, which
+        # has no business rewriting where a vehicle was sent.
+        stops=any_of("trips.edit"),
+        stop=any_of("trips.edit"),
+        reorder_stops=any_of("trips.edit"),
         calendar=can_read("trips"),
     )
 
@@ -411,6 +451,9 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
                 created_by=user,
             )
             _displace_for(trip, data.get("_blockers") or [], user)
+            # In the same transaction as the trip: a plan is never left behind
+            # holding only some of the itinerary it was saved with.
+            _append_stops(trip, data.get("stops") or [], user)
         return Response(TripSerializer(trip).data, status=201)
 
     def update(self, request, *args, **kwargs):
@@ -430,6 +473,11 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
                     setattr(trip, field, data[field])
             if "expected_return" in data:
                 trip.expected_return = data["expected_return"]
+            # Stops are deliberately NOT touched by an edit. They outlive the
+            # window in which a plan can be edited at all, so they have their
+            # own actions; accepting them here too would mean a PATCH that
+            # omits them looks like a request to clear the itinerary.
+            data.pop("stops", None)
             trip.save()
             # An edit can move a trip onto a recurring date just as a new plan
             # can, so it goes through the same gate.
@@ -455,6 +503,125 @@ class TripViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         trip.cancel_reason = request.data.get("reason", "")
         trip.save(update_fields=["status", "cancelled_at", "cancel_reason"])
         return Response(TripSerializer(trip).data)
+
+    @action(detail=True, methods=["post"], url_path="stops")
+    def stops(self, request, pk=None):
+        """Adds to the trip's itinerary. Write-only: stops are read nested on
+        the trip itself (TripSerializer.stops), so anyone who may read a trip
+        sees its stops, while only trips.edit may change them.
+
+        Separate from update() because update() refuses a trip that has left
+        the gate, and adding a stop mid-trip is the main thing this is for: a
+        department asks for a pickup an hour after the vehicle left. The rest
+        of the trip stays locked — vehicle, driver and purpose were authorized
+        before departure and still cannot change after it.
+
+        A finished or cancelled trip is closed to stops. Its itinerary is
+        history by then, and a stop added to it would describe a journey that
+        is over.
+        """
+        trip = self.get_object()
+        if trip.status not in (Trip.Status.PLANNED, Trip.Status.OPEN):
+            raise ValidationError(
+                {"detail": f"This trip is {trip.get_status_display().lower()} — its itinerary can no longer change."}
+            )
+
+        # One stop or several; the dialog sends one at a time, the plan dialog
+        # sends the lot.
+        payload = request.data if isinstance(request.data, list) else [request.data]
+        serializer = TripStopInputSerializer(data=payload, many=True)
+        serializer.is_valid(raise_exception=True)
+        user = request.user if request.user.is_authenticated else None
+
+        with transaction.atomic():
+            created = _append_stops(trip, serializer.validated_data, user)
+            # A trip that has already left was authorized as it stood, so a
+            # change to it after the fact is worth a line in the audit log.
+            # A stop added to a plan that has not moved yet is just planning.
+            if trip.status == Trip.Status.OPEN:
+                AuditLogEntry.objects.create(
+                    user=user,
+                    transaction=f"Stop added mid-trip — {trip.trip_number}",
+                    previous_value=f"{trip.stops.count() - len(created)} stop(s)",
+                    new_value=", ".join(stop.name for stop in created),
+                    reason=f"{trip.vehicle.registration_number} is out; itinerary extended after departure",
+                )
+        return Response(TripStopSerializer(created, many=True).data, status=201)
+
+    @action(detail=True, methods=["patch", "delete"], url_path=r"stops/(?P<stop_id>[^/]+)")
+    def stop(self, request, pk=None, stop_id=None):
+        """Edit or drop a single stop. Same window as adding one: while the
+        trip is planned or open, never once it is finished."""
+        trip = self.get_object()
+        if trip.status not in (Trip.Status.PLANNED, Trip.Status.OPEN):
+            raise ValidationError(
+                {"detail": f"This trip is {trip.get_status_display().lower()} — its itinerary can no longer change."}
+            )
+        stop = get_object_or_404(TripStop, pk=stop_id, trip=trip)
+
+        if request.method == "DELETE":
+            name = stop.name
+            stop.delete()
+            if trip.status == Trip.Status.OPEN:
+                AuditLogEntry.objects.create(
+                    user=request.user if request.user.is_authenticated else None,
+                    transaction=f"Stop removed mid-trip — {trip.trip_number}",
+                    previous_value=name,
+                    new_value="removed",
+                    reason=f"{trip.vehicle.registration_number} is out; itinerary shortened after departure",
+                )
+            return Response(status=204)
+
+        serializer = TripStopInputSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        if "name" in data:
+            stop.name = data["name"]
+        if "note" in data:
+            stop.note = data["note"]
+        # Position is deliberately not editable one stop at a time. Moving a
+        # single stop to position 0 while another already holds it leaves two
+        # stops claiming the same place and the order decided by whichever was
+        # created first — an itinerary that reads differently from what was
+        # asked for. Reordering goes through reorder_stops below, which sets
+        # every position at once.
+        stop.save()
+        return Response(TripStopSerializer(stop).data)
+
+    @action(detail=True, methods=["post"], url_path="stops-order")
+    def reorder_stops(self, request, pk=None):
+        """Sets the whole itinerary's order at once, from a list of stop ids.
+
+        Wholesale rather than per-stop: an itinerary only means anything as a
+        sequence, and assigning positions one at a time can leave two stops
+        claiming the same place. The caller sends the order it wants to end up
+        with, and every position is rewritten to match it.
+        """
+        trip = self.get_object()
+        if trip.status not in (Trip.Status.PLANNED, Trip.Status.OPEN):
+            raise ValidationError(
+                {"detail": f"This trip is {trip.get_status_display().lower()} — its itinerary can no longer change."}
+            )
+
+        ordered_ids = request.data.get("stop_ids")
+        if not isinstance(ordered_ids, list) or not ordered_ids:
+            raise ValidationError({"stop_ids": "Send the stop ids in the order you want them."})
+
+        stops = {str(stop.id): stop for stop in trip.stops.all()}
+        # Every stop, exactly once: a partial list would silently leave the
+        # stops it omits wherever they happened to be, which is how an
+        # itinerary ends up in an order nobody chose.
+        if sorted(str(i) for i in ordered_ids) != sorted(stops):
+            raise ValidationError(
+                {"stop_ids": "Send every stop on this trip exactly once."}
+            )
+
+        with transaction.atomic():
+            for position, stop_id in enumerate(ordered_ids):
+                stop = stops[str(stop_id)]
+                stop.position = position
+                stop.save(update_fields=["position"])
+        return Response(TripStopSerializer(trip.stops.all(), many=True).data)
 
     @action(detail=False, methods=["get"], url_path="open-for-vehicle")
     def open_for_vehicle(self, request):

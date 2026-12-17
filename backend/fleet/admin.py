@@ -8,6 +8,7 @@ from fleet.models import (
     Trip,
     TripSchedule,
     TripScheduleException,
+    TripStop,
     Vehicle,
 )
 
@@ -15,6 +16,7 @@ admin.site.register(Vehicle)
 admin.site.register(Driver)
 admin.site.register(Guard)
 admin.site.register(Trip)
+admin.site.register(TripStop)
 admin.site.register(FuelEntry)
 
 

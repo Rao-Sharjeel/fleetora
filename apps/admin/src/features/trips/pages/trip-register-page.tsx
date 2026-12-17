@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useTrips, useCancelTripPlan } from "@/features/trips/hooks";
 import { TripPlanDialog } from "@/features/trips/components/trip-plan-dialog";
+import { TripStopsDialog } from "@/features/trips/components/trip-stops-dialog";
 import { formatDateTime, formatKm } from "@/lib/formatters";
 import { useCan } from "@/hooks/use-session";
 import type { Trip } from "@/types";
@@ -63,7 +64,24 @@ export function TripRegisterPage() {
       },
     },
     { accessorKey: "purpose", header: "Purpose" },
-    { accessorKey: "destination", header: "Destination" },
+    {
+      accessorKey: "destination",
+      header: "Destination",
+      cell: ({ row }) => {
+        const trip = row.original;
+        const stops = trip.stops ?? [];
+        return (
+          <div className="flex flex-col">
+            <span>{trip.destination}</span>
+            {stops.length > 0 && (
+              <span className="text-xs text-muted-foreground">
+                via {stops.map((s) => s.name).join(" → ")}
+              </span>
+            )}
+          </div>
+        );
+      },
+    },
     {
       id: "when",
       header: "Out Time",
@@ -90,13 +108,23 @@ export function TripRegisterPage() {
       header: "",
       cell: ({ row }) => {
         const trip = row.original;
-        if (trip.status !== "planned" || !canEdit) return null;
+        if (!canEdit) return null;
+        // Stops stay open while the vehicle is out; everything else about a
+        // trip is fixed the moment it leaves the gate, so edit and cancel
+        // remain planned-only.
+        const canChangeItinerary = trip.status === "planned" || trip.status === "open";
+        if (!canChangeItinerary) return null;
         return (
           <div className="flex justify-end gap-1">
-            <TripPlanDialog mode="edit" trip={trip} />
-            <Button variant="ghost" size="icon" onClick={() => handleCancel(trip)} aria-label="Cancel plan">
-              <Ban className="h-4 w-4" />
-            </Button>
+            <TripStopsDialog trip={trip} />
+            {trip.status === "planned" && (
+              <>
+                <TripPlanDialog mode="edit" trip={trip} />
+                <Button variant="ghost" size="icon" onClick={() => handleCancel(trip)} aria-label="Cancel plan">
+                  <Ban className="h-4 w-4" />
+                </Button>
+              </>
+            )}
           </div>
         );
       },

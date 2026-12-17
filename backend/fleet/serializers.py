@@ -21,6 +21,7 @@ from fleet.models import (
     OdometerRead,
     Trip,
     TripSchedule,
+    TripStop,
     TripScheduleException,
     Vehicle,
     VehiclePhoto,
@@ -256,6 +257,25 @@ class VehicleListSerializer(VehicleSerializer):
         fields = [f for f in VehicleSerializer.Meta.fields if f not in ("photos", "photo_url")]
 
 
+class TripStopSerializer(serializers.ModelSerializer):
+    """A stop on a trip's itinerary. Read nested on the trip; written through
+    TripViewSet's own stops actions, which enforce when a stop may be added."""
+
+    # Derived from the trip's out_time, not stored — see TripStop. Read-only
+    # so the dashboard can mark a detour that was authorized after departure
+    # differently from one that was planned from the start.
+    added_after_departure = serializers.BooleanField(read_only=True)
+    added_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TripStop
+        fields = ["id", "position", "name", "note", "created_at", "added_after_departure", "added_by_name"]
+        read_only_fields = ["id", "created_at"]
+
+    def get_added_by_name(self, obj: TripStop) -> str:
+        return obj.created_by.name if obj.created_by_id else ""
+
+
 class TripSerializer(serializers.ModelSerializer):
     """The read shape for a trip, at any stage from planned to cancelled. Not
     used to accept writes any more — planning, editing and confirming an exit
@@ -285,6 +305,10 @@ class TripSerializer(serializers.ModelSerializer):
     # returned_driver_name is who brought it back when that was someone else.
     assigned_driver_name = serializers.SerializerMethodField()
     returned_driver_name = serializers.SerializerMethodField()
+    # Nested read-only: a trip is never written with its stops attached except
+    # at planning time (TripPlanSerializer below), because a stop may be added
+    # long after the trip itself can no longer be edited.
+    stops = TripStopSerializer(many=True, read_only=True)
 
     class Meta:
         model = Trip
@@ -297,6 +321,7 @@ class TripSerializer(serializers.ModelSerializer):
             "driver_name",
             "assigned_driver_name",
             "returned_driver_name",
+            "stops",
             "guard_id",
             "purpose",
             "destination",
@@ -391,6 +416,18 @@ class ReadOdometerSerializer(serializers.Serializer):
             raise serializers.ValidationError("Not valid base64 image data.")
 
 
+class TripStopInputSerializer(serializers.Serializer):
+    """What the caller may set on a stop. Separate from TripStopSerializer so
+    that id, created_at and the derived added_after_departure can never be
+    written from outside."""
+
+    name = serializers.CharField(max_length=120)
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+    # Optional: left out, the stop goes to the end of the list. The view
+    # assigns the number, so a caller cannot leave the order half-written.
+    position = serializers.IntegerField(required=False, min_value=0, allow_null=True)
+
+
 class TripPlanSerializer(serializers.Serializer):
     """Input for planning a trip (POST/PATCH /trips/) — the Transport Incharge
     authorizing a vehicle+driver combination before anyone reaches the gate.
@@ -416,6 +453,12 @@ class TripPlanSerializer(serializers.Serializer):
     # about to displace and has said to go ahead anyway. Never a default:
     # losing the Monday shuttle has to be a decision somebody made.
     displace_schedules = serializers.BooleanField(required=False, default=False)
+    # Stops the itinerary is known to include at planning time. Optional, and
+    # accepted here only so the Plan Trip dialog can save a trip and its stops
+    # in one request rather than leaving a trip behind if the second call
+    # fails. Anything added later goes through TripViewSet's stops actions,
+    # which is also the only route once the vehicle has left.
+    stops = TripStopInputSerializer(many=True, required=False)
 
     def validate(self, attrs):
         editing = self.instance

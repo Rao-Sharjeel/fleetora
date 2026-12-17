@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { Pencil, Plus } from "lucide-react";
+import { Pencil, Plus, X } from "lucide-react";
 import { toast } from "sonner";
 import { FormField } from "@/components/shared/form-field";
 import { Button } from "@/components/ui/button";
@@ -14,7 +14,7 @@ import { ApiError } from "@/lib/api-client";
 import { useVehicles } from "@/features/vehicles/hooks";
 import { useDrivers } from "@/features/drivers/hooks";
 import { useMasterCollection } from "@/features/master-data/hooks";
-import type { TripPlanPayload } from "@/services/trips.service";
+import type { TripPlanPayload, TripStopInput } from "@/services/trips.service";
 import type { BlockingSchedule, Trip } from "@/types";
 
 const schema = z.object({
@@ -76,12 +76,23 @@ export function TripPlanDialog({ mode, trip }: TripPlanDialogProps) {
   const planTrip = usePlanTrip();
   const updateTripPlan = useUpdateTripPlan();
 
+  // Only for a new plan. An existing trip's stops are managed by
+  // TripStopsDialog, which also works after departure — editing them here
+  // would mean a plan edit that omits stops looked like a request to clear
+  // the itinerary.
+  const [stops, setStops] = useState<TripStopInput[]>([]);
+  const [stopDraft, setStopDraft] = useState("");
+
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
     defaultValues: trip ? tripToFormValues(trip) : defaultValues,
   });
 
   useEffect(() => {
+    if (open) {
+      setStops([]);
+      setStopDraft("");
+    }
     if (open) form.reset(trip ? tripToFormValues(trip) : defaultValues);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
@@ -112,6 +123,9 @@ export function TripPlanDialog({ mode, trip }: TripPlanDialogProps) {
       ...values,
       plannedOutTime: new Date(values.plannedOutTime).toISOString(),
       expectedReturn: values.expectedReturn ? new Date(values.expectedReturn).toISOString() : undefined,
+      // Sent with the trip, not after it: a second call that failed would
+      // leave a saved trip holding half the itinerary it was meant to have.
+      ...(mode === "add" && stops.length > 0 ? { stops } : {}),
     };
     try {
       await save(payload, false);
@@ -239,6 +253,68 @@ export function TripPlanDialog({ mode, trip }: TripPlanDialogProps) {
               <Input {...form.register("remarks")} />
             </FormField>
           </div>
+          {mode === "add" && (
+            <div className="flex flex-col gap-2 border-t border-border pt-3">
+              <p className="text-sm font-medium">Stops on the way (optional)</p>
+              {stops.length > 0 && (
+                <div className="flex flex-col gap-1">
+                  {stops.map((stop, index) => (
+                    <div
+                      key={`${stop.name}-${index}`}
+                      className="flex items-center justify-between rounded-lg border border-border px-3 py-2 text-sm"
+                    >
+                      <span>
+                        <span className="text-muted-foreground">{index + 1}. </span>
+                        {stop.name}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        aria-label={`Remove ${stop.name}`}
+                        onClick={() => setStops(stops.filter((_, i) => i !== index))}
+                      >
+                        <X className="h-4 w-4" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="flex gap-2">
+                <Input
+                  value={stopDraft}
+                  onChange={(e) => setStopDraft(e.target.value)}
+                  placeholder="e.g. Gulberg warehouse"
+                  // Enter adds a stop rather than submitting the form, which
+                  // would otherwise plan the trip halfway through typing an
+                  // itinerary.
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      const trimmed = stopDraft.trim();
+                      if (!trimmed) return;
+                      setStops([...stops, { name: trimmed }]);
+                      setStopDraft("");
+                    }
+                  }}
+                />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={!stopDraft.trim()}
+                  onClick={() => {
+                    setStops([...stops, { name: stopDraft.trim() }]);
+                    setStopDraft("");
+                  }}
+                >
+                  Add
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                More can be added later, even once the vehicle has left.
+              </p>
+            </div>
+          )}
           <DialogFooter>
             <Button type="submit" loading={planTrip.isPending || updateTripPlan.isPending} loadingText="Saving…">
               {mode === "edit" ? "Save Changes" : "Plan Trip"}
