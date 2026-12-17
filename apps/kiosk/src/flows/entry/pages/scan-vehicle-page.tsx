@@ -15,11 +15,15 @@ export function ScanVehiclePage() {
       onResolved={(vehicle) => {
         setVehicle(vehicle);
         // A vehicle that isn't marked "outside" has no open trip to close — the
-        // mirror image of Exit's double-exit block.
-        setStep(vehicle.status === "outside" ? "CAPTURE_ODOMETER" : "NO_OPEN_TRIP_BLOCKED");
+        // mirror image of Exit's double-exit block. Checked before the driver
+        // is scanned rather than after, which is the one behaviour the
+        // reordering changes: a vehicle with no open trip now stops the guard
+        // immediately instead of after a driver scan that was never going to
+        // be used.
+        setStep(vehicle.status === "outside" ? "SCAN_DRIVER" : "NO_OPEN_TRIP_BLOCKED");
       }}
       onCancel={reset}
-      onBack={() => setStep("DRIVER_IDENTIFIED")}
+      onBack={() => setStep("GUARD_IDENTIFIED")}
       devSkipCode="QR-VEH-002"
     />
   );

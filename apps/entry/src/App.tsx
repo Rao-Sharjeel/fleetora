@@ -14,6 +14,18 @@ import { ReturnConditionPage } from "@/pages/return-condition-page";
 import { ConfirmSavePage } from "@/pages/confirm-save-page";
 import { RecordSavedPage } from "@/pages/record-saved-page";
 
+// Guard → Vehicle → Driver → Odometer → Condition → Confirm.
+//
+// The same scan order as Exit, deliberately. It used to scan the driver
+// first, on the reasoning that the returning driver is the person standing
+// at the window — but a guard who works both gates then had to remember
+// which way round this one went, and the cost of getting it wrong is a
+// scan taken twice with a vehicle waiting. Matching Exit is worth more
+// than the half-step it saves.
+//
+// It also moves the open-trip check earlier: a vehicle that was never
+// marked Outside now stops the guard at the vehicle scan, instead of
+// after a driver scan that was always going to be discarded.
 const STEP_PAGES: Record<EntryStep, () => ReactElement | null> = {
   SPLASH: SplashPage,
   SCAN_GUARD: ScanGuardPage,

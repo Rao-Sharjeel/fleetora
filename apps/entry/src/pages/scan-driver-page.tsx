@@ -15,8 +15,8 @@ export function ScanDriverPage() {
         return driver && driver.status === "active" ? driver : undefined;
       }}
       onResolved={setDriver}
-      onCancel={() => setStep("GUARD_IDENTIFIED")}
-      onBack={() => setStep("GUARD_IDENTIFIED")}
+      onCancel={() => setStep("SCAN_VEHICLE")}
+      onBack={() => setStep("SCAN_VEHICLE")}
       devSkipCode="EMP-102"
     />
   );

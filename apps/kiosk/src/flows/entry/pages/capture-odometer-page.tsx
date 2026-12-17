@@ -214,7 +214,7 @@ export function CaptureOdometerPage() {
   }
 
   return (
-    <KioskShell onBack={() => setStep("SCAN_VEHICLE")}>
+    <KioskShell onBack={() => setStep("DRIVER_IDENTIFIED")}>
       <h1 className="text-lg font-semibold">Capture Odometer Reading</h1>
       <p className="text-sm text-kiosk-muted">
         Fit the odometer digits inside the box. Use the zoom slider to fill it rather than moving the phone closer,
