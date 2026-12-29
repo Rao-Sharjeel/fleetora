@@ -17,15 +17,20 @@ export async function printVehicleQrLabel(registrationNumber: string, qrCode: st
     <title>QR Label — ${registrationNumber}</title>
     <style>
       @page { size: 4in 4in; margin: 0.15in; }
-      body {
-        font-family: system-ui, sans-serif;
+      /* No full-viewport height: a print target that ignores @page (phone print
+         systems force A4) would resolve 100vh to the whole sheet, and the
+         vertically-centred content would then straddle the A4 page break —
+         plate on page 1, QR on page 2. Keeping the label a compact block that
+         never breaks keeps it on one page whatever paper the driver picks. */
+      html, body { margin: 0; }
+      body { font-family: system-ui, sans-serif; }
+      .label {
         display: flex;
         flex-direction: column;
         align-items: center;
-        justify-content: center;
         gap: 0.15in;
-        margin: 0;
-        height: 100vh;
+        break-inside: avoid;
+        page-break-inside: avoid;
       }
       .plate {
         font-size: 28px;
@@ -36,8 +41,10 @@ export async function printVehicleQrLabel(registrationNumber: string, qrCode: st
     </style>
   </head>
   <body>
-    <div class="plate">${registrationNumber}</div>
-    <img src="${dataUrl}" alt="QR code for ${registrationNumber}" />
+    <div class="label">
+      <div class="plate">${registrationNumber}</div>
+      <img src="${dataUrl}" alt="QR code for ${registrationNumber}" />
+    </div>
   </body>
 </html>`);
   win.document.close();
