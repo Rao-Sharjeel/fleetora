@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { addDays, format, isSameDay, parseISO, startOfWeek } from "date-fns";
+import { formatFleetTime } from "@/lib/fleet-time";
 import { CalendarDays, ChevronLeft, ChevronRight, Repeat } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -120,7 +121,7 @@ export function TripCalendarCard() {
               >
                 <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", toneFor(entry).accent)} />
                 <span className="font-tabular shrink-0 font-semibold text-foreground">
-                  {entry.departsAt ? format(parseISO(entry.departsAt), "HH:mm") : "—"}
+                  {formatFleetTime(entry.departsAt)}
                 </span>
                 <span className="font-tabular shrink-0 text-foreground/80">
                   {(entry.source === "trip"

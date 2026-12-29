@@ -15,6 +15,7 @@ import { useVehicles } from "@/features/vehicles/hooks";
 import { useDrivers } from "@/features/drivers/hooks";
 import { useMasterCollection } from "@/features/master-data/hooks";
 import { cn } from "@/lib/utils";
+import { formatFleetTime } from "@/lib/fleet-time";
 import type { SchedulePreviewPayload } from "@/services/trip-schedules.service";
 import type { TripSchedule } from "@/types";
 
@@ -433,7 +434,7 @@ export function ScheduleDialog({ mode, schedule, initialDate, trigger }: Schedul
                   >
                     <span className="font-tabular">
                       {format(parseISO(occurrence.date), "EEE d MMM")} ·{" "}
-                      {format(parseISO(occurrence.departsAt), "HH:mm")}
+                      {formatFleetTime(occurrence.departsAt)}
                     </span>
                     {occurrence.conflict && (
                       <span className="flex min-w-0 items-center gap-1 truncate">

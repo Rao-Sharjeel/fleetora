@@ -8,13 +8,13 @@ import {
   getISOWeek,
   isSameDay,
   isSameMonth,
-  parseISO,
   startOfMonth,
   startOfWeek,
 } from "date-fns";
 import { ArrowUpRight, Ban, Check, Clock, Repeat, TriangleAlert } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { formatFleetTime } from "@/lib/fleet-time";
 import type { CalendarEntry } from "@/types";
 
 /** Monday-first, matching how the backend numbers weekdays (Monday=0) and how
@@ -106,8 +106,7 @@ export function toneFor(entry: CalendarEntry): CalendarTone {
 }
 
 function entryTime(entry: CalendarEntry): string {
-  if (!entry.departsAt) return "";
-  return format(parseISO(entry.departsAt), "HH:mm");
+  return formatFleetTime(entry.departsAt, "");
 }
 
 function entryVehicle(entry: CalendarEntry): string {

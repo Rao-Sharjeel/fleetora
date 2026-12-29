@@ -45,6 +45,7 @@ import {
 import { useCancelTripPlan } from "@/features/trips/hooks";
 import { useCan } from "@/hooks/use-session";
 import { cn } from "@/lib/utils";
+import { formatFleetTime } from "@/lib/fleet-time";
 import type { CalendarEntry } from "@/types";
 
 const ALL = "all";
@@ -378,7 +379,7 @@ export function TripCalendarPage() {
                   )}
                 >
                   <span className="font-tabular text-sm font-semibold">
-                    {entry.departsAt ? format(parseISO(entry.departsAt), "HH:mm") : "—"}
+                    {formatFleetTime(entry.departsAt)}
                   </span>
                   {entry.source === "schedule" && (
                     <Repeat className="h-3 w-3 opacity-70" aria-label="Recurring" />

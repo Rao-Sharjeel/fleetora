@@ -1,6 +1,7 @@
 import { useMemo } from "react";
-import { addDays, eachDayOfInterval, format, isSameDay, isWeekend, parseISO } from "date-fns";
+import { addDays, eachDayOfInterval, format, isSameDay, isWeekend } from "date-fns";
 import { cn } from "@/lib/utils";
+import { formatFleetTime } from "@/lib/fleet-time";
 import { toneFor } from "@/features/trip-schedules/components/month-grid";
 import type { CalendarEntry } from "@/types";
 
@@ -45,7 +46,7 @@ function destinationOf(entry: CalendarEntry): string {
 }
 
 function timeOf(entry: CalendarEntry): string {
-  return entry.departsAt ? format(parseISO(entry.departsAt), "HH:mm") : "—";
+  return formatFleetTime(entry.departsAt);
 }
 
 /** The schedule board: one row per vehicle, one column per day.

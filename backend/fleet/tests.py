@@ -13,7 +13,6 @@ from django.utils import timezone
 
 from accounts.models import KioskDevice, Permission, User
 from audit.models import AuditLogEntry
-from common.models import FleetSettings
 from common.testing import TenantAPITestCase
 from fleet import schedules as schedule_engine
 from alerts.models import Alert
@@ -650,9 +649,8 @@ class TripScheduleTests(TenantAPITestCase):
             name="Shuttle Driver", company_id_code="SCH-EMP-1", cnic="12345-7654321-1", mobile="0300-7654321",
             licence_number="LHR-900", licence_category="HTV", licence_expiry="2030-01-01", department="Admin",
         )
-        settings_row = FleetSettings.load()
-        settings_row.timezone = "Asia/Karachi"
-        settings_row.save(update_fields=["timezone"])
+        # The fleet clock is fixed at Asia/Karachi (common.models.FLEET_TIMEZONE),
+        # so these expectations need no per-test timezone setup.
 
     def schedule_payload(self, **overrides):
         payload = {
