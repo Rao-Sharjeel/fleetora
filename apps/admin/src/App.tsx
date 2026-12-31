@@ -11,6 +11,7 @@ import { DriverProfilePage } from "@/features/drivers/pages/driver-profile-page"
 import { GuardsListPage } from "@/features/guards/pages/guards-list-page";
 import { GuardProfilePage } from "@/features/guards/pages/guard-profile-page";
 import { RequisitionsPage } from "@/features/requisitions/pages/requisitions-page";
+import { RentalsPage } from "@/features/rentals/pages/rentals-page";
 import { VehiclesOutsidePage } from "@/features/vehicles-outside/pages/vehicles-outside-page";
 import { TripRegisterPage } from "@/features/trips/pages/trip-register-page";
 import { TripCalendarPage } from "@/features/trip-schedules/pages/trip-calendar-page";
@@ -131,6 +132,14 @@ export default function App() {
           element={
             <PermissionGuard anyOf={["requisitions.view"]}>
               <RequisitionsPage />
+            </PermissionGuard>
+          }
+        />
+        <Route
+          path="/rentals"
+          element={
+            <PermissionGuard anyOf={["rentals.view"]}>
+              <RentalsPage />
             </PermissionGuard>
           }
         />

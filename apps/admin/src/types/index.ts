@@ -424,6 +424,57 @@ export interface Requisition {
   status: "pending" | "approved" | "rejected" | "fulfilled";
 }
 
+/** How the rent was agreed: once for the whole run, or per day. */
+export type RentalBasis = "trip" | "daily";
+
+export type RentalStatus = "active" | "completed" | "cancelled";
+
+/**
+ * A vehicle hired in from outside — the staff pick & drop van, or a one-off
+ * run whose rent was settled in one figure.
+ *
+ * Not a Vehicle: a rented car has no internal id, no QR label and never
+ * reaches a gate kiosk, so none of the fleet machinery (fuel averages, tyres,
+ * service intervals, document expiry) applies to it.
+ *
+ * Only the first seven fields are required by the API. The rest are optional
+ * because whoever fills this in is usually copying a message from the hire
+ * company.
+ */
+export interface VehicleRental {
+  id: string;
+  rentalNumber: string;
+  basis: RentalBasis;
+  vendor: string;
+  registrationNumber: string;
+  withDriver: boolean;
+  purpose: string;
+  /** Whole-trip rent when basis is "trip"; the per-day rate when "daily". */
+  rate: number;
+  startDate: string;
+  /** Absent means a single-day run, or an open-ended hire still going. */
+  endDate?: string | null;
+  department?: string;
+  destination?: string;
+  /** One line as the hire company gives it: "Toyota Hiace 2019, 14-seater". */
+  vehicleDescription?: string;
+  /** Set only when one of our own drivers takes a self-drive hire. */
+  driverId?: string | null;
+  vendorDriverName?: string;
+  vendorDriverMobile?: string;
+  /** Monday=0 … Sunday=6, matching TripSchedule.weekdays. Empty = every day. */
+  operatingWeekdays: number[];
+  fuelPaidBy?: "vendor" | "company" | "";
+  status: RentalStatus;
+  closedReason?: string;
+  remarks?: string;
+  /** Server-derived, never sent: 0 for a whole-trip rent, which isn't counted in days. */
+  billableDays: number;
+  /** Server-derived: the rent itself for a trip, rate x days for a daily hire. */
+  totalAmount: number;
+  createdAt: string;
+}
+
 export interface Alert {
   id: string;
   type: "maintenance" | "tyre" | "document" | "fuel_exception" | "overdue_return" | "gate_exception";

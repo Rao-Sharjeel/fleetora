@@ -44,6 +44,9 @@ READ_ACCESS: dict[str, tuple[str, ...]] = {
     "documents": ("documents.view", "vehicles.view", "drivers.view"),
     "alerts": ("alerts.view", "dashboard.view"),
     "requisitions": ("requisitions.view",),
+    # Rented vehicles sit outside the fleet entirely, so nothing else needs to
+    # read them except the screens that show what transport cost.
+    "rentals": ("rentals.view", "dashboard.view", "reports.view"),
     "odometer_issues": ("odometer_issues.view",),
     # The capture trail reuses the unreadable-odometer permission: same
     # domain, same people, and a separate codename would need catalog and

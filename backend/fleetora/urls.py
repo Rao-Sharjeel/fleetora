@@ -11,6 +11,7 @@ urlpatterns = [
     path("api/", include("maintenance.urls")),
     path("api/", include("documents.urls")),
     path("api/", include("requisitions.urls")),
+    path("api/", include("rentals.urls")),
     path("api/", include("common.urls")),
     path("api/", include("backups.urls")),
     # tenants.urls (Super Admin login + tenant management) — gated by

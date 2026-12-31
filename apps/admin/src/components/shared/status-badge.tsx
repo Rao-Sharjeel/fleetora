@@ -11,6 +11,7 @@ type KnownStatus =
   | TripDurationStatus
   | MaintenanceAlertStatus
   | DocumentAlertStatus
+  | "active"
   | "planned"
   | "open"
   | "completed"
@@ -38,6 +39,7 @@ const STATUS_CONFIG: Record<KnownStatus, { label: string; variant: BadgeProps["v
   expiring_soon: { label: "Expiring Soon", variant: "warning" },
   expired: { label: "Expired", variant: "destructive" },
 
+  active: { label: "Active", variant: "success" },
   planned: { label: "Planned", variant: "warning" },
   open: { label: "Open", variant: "secondary" },
   completed: { label: "Completed", variant: "success" },

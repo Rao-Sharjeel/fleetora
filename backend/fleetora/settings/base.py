@@ -60,6 +60,7 @@ TENANT_APPS = [
     "maintenance",
     "documents",
     "requisitions",
+    "rentals",
     "alerts",
     "audit",
     "masterdata",

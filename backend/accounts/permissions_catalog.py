@@ -53,6 +53,12 @@ PERMISSION_GROUPS: list[dict] = [
         ("requisitions.delete", "Delete requisitions awaiting approval"),
         ("requisitions.approve", "Approve or reject requisitions"),
     ]},
+    {"key": "rentals", "label": "Rented Vehicles", "permissions": [
+        ("rentals.view", "View rented vehicles"),
+        ("rentals.create", "Record a rented vehicle"),
+        ("rentals.edit", "Edit, close or cancel a rental"),
+        ("rentals.delete", "Delete a rental"),
+    ]},
     {"key": "fuel", "label": "Fuel", "permissions": [
         ("fuel.view", "View fuel entries"),
         ("fuel.create", "Add fuel entries"),
@@ -144,6 +150,7 @@ SYSTEM_ROLES: dict[str, dict] = {
             "drivers.create", "drivers.edit", "drivers.delete",
             "trips.view", "trips.create", "trips.edit",
             "requisitions.create", "requisitions.edit", "requisitions.approve",
+            "rentals.create", "rentals.edit", "rentals.delete",
             "fuel.create", "fuel.edit", "fuel.delete",
             "maintenance.create", "maintenance.edit", "maintenance.delete",
             "tyres.create", "tyres.edit", "tyres.delete",
@@ -158,6 +165,7 @@ SYSTEM_ROLES: dict[str, dict] = {
         "description": "Read-only oversight of the fleet.",
         "permissions": [
             "dashboard.view", "vehicles.view", "drivers.view", "trips.view",
+            "rentals.view",
             "alerts.manage", "reports.view",
         ],
     },

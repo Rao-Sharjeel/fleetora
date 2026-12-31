@@ -10,7 +10,7 @@ import {
   startOfWeek,
   startOfYear,
 } from "date-fns";
-import { Truck, Route, Fuel, Wrench, Wallet, Gauge } from "lucide-react";
+import { Truck, Route, Fuel, Wrench, Wallet, Gauge, CarFront } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -22,6 +22,7 @@ import { useFuelEntries } from "@/features/fuel/hooks";
 import { useMaintenanceRecords } from "@/features/maintenance/hooks";
 import { useVehicles } from "@/features/vehicles/hooks";
 import { useDrivers } from "@/features/drivers/hooks";
+import { useRentalCost } from "@/features/rentals/hooks";
 import { formatCurrency, formatKm } from "@/lib/formatters";
 
 type Period = "today" | "week" | "month" | "year";
@@ -47,6 +48,12 @@ function periodInterval(period: Period, now: Date): { start: Date; end: Date } {
   }
 }
 
+/** A local YYYY-MM-DD, not toISOString() — that converts to UTC first, which
+ * shifts the date by a day for part of every day in Pakistan. */
+function toIsoDate(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 export function ReportsPage() {
   const [period, setPeriod] = useState<Period>("month");
   const { data: trips = [] } = useTrips();
@@ -55,8 +62,13 @@ export function ReportsPage() {
   const { data: vehicles = [] } = useVehicles();
   const { data: drivers = [] } = useDrivers();
 
+  // One window for both the local aggregation below and the rental cost the
+  // API apportions, so the two can never describe different days.
+  const { start, end } = useMemo(() => periodInterval(period, new Date()), [period]);
+  const { data: rentalCost } = useRentalCost(toIsoDate(start), toIsoDate(end));
+  const rentalTotal = rentalCost?.total ?? 0;
+
   const summary = useMemo(() => {
-    const { start, end } = periodInterval(period, new Date());
     const inRange = (iso: string) => isWithinInterval(new Date(iso), { start, end });
 
     // Planned/cancelled trips have no outTime — they never actually happened,
@@ -69,9 +81,14 @@ export function ReportsPage() {
     const totalFuelLitres = periodFuel.reduce((sum, f) => sum + f.litres, 0);
     const totalFuelCost = periodFuel.reduce((sum, f) => sum + f.total, 0);
     const maintenanceCost = periodMaintenance.reduce((sum, m) => sum + m.totalCost, 0);
-    const totalOperatingCost = totalFuelCost + maintenanceCost;
+    // Hired-in vehicles are a third cost of running transport, alongside
+    // fuel and maintenance.
+    const totalOperatingCost = totalFuelCost + maintenanceCost + rentalTotal;
     const avgKmpl = totalFuelLitres ? totalKm / totalFuelLitres : 0;
-    const costPerKm = totalKm ? totalOperatingCost / totalKm : 0;
+    // Owned-fleet cost only: a rented car's km never reach totalKm (nothing
+    // reads its odometer), so folding its rent in would make every rental
+    // look like infinite cost per km.
+    const costPerKm = totalKm ? (totalFuelCost + maintenanceCost) / totalKm : 0;
 
     return {
       totalTrips: periodTrips.length,
@@ -79,11 +96,12 @@ export function ReportsPage() {
       totalFuelLitres,
       totalFuelCost,
       maintenanceCost,
+      rentalCost: rentalTotal,
       totalOperatingCost,
       avgKmpl,
       costPerKm,
     };
-  }, [period, trips, fuelEntries, maintenanceRecords]);
+  }, [start, end, trips, fuelEntries, maintenanceRecords, rentalTotal]);
 
   const vehicleRows = vehicles.map((v) => {
     const vTrips = trips.filter((t) => t.vehicleId === v.id);
@@ -148,6 +166,7 @@ export function ReportsPage() {
               <KpiCard label="Avg. Fuel Average" value={`${summary.avgKmpl.toFixed(2)} KM/L`} icon={Fuel} tone="success" />
               <KpiCard label="Fuel Cost" value={formatCurrency(summary.totalFuelCost)} icon={Wallet} />
               <KpiCard label="Maintenance Cost" value={formatCurrency(summary.maintenanceCost)} icon={Wrench} tone="warning" />
+              <KpiCard label="Rental Cost" value={formatCurrency(summary.rentalCost)} icon={CarFront} tone="warning" />
               <KpiCard label="Total Operating Cost" value={formatCurrency(summary.totalOperatingCost)} icon={Wallet} tone="warning" />
               <KpiCard label="Cost / KM" value={formatCurrency(Math.round(summary.costPerKm))} icon={Gauge} />
             </div>
