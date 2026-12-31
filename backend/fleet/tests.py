@@ -618,9 +618,11 @@ class OdometerReadTrailTests(TenantAPITestCase):
         self.assertEqual(response.status_code, 200, response.data)
         row = response.data["results"][0] if isinstance(response.data, dict) else response.data[0]
         self.assertEqual(row["reading"], 324219)
-        self.assertEqual(row["deviceName"], "Gate 1 phone")
-        self.assertEqual(row["registrationNumber"], "LEA-9001")
-        self.assertTrue(row["photoUrl"])
+        # response.data is the serializer's own snake_case — camelCase is the
+        # renderer's doing, and it has not run yet at this point.
+        self.assertEqual(row["device_name"], "Gate 1 phone")
+        self.assertEqual(row["registration_number"], "LEA-9001")
+        self.assertTrue(row["photo_url"])
 
     def test_a_vehicle_that_does_not_exist_is_rejected(self):
         response = self.file(vehicleId="00000000-0000-0000-0000-000000000000")
