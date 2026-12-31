@@ -3,6 +3,7 @@ from datetime import date
 from decimal import Decimal
 
 from django.db.models import Q
+from django.shortcuts import get_object_or_404
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -11,12 +12,16 @@ from accounts.access import PermissionRulesMixin, any_of, can_read, crud_rules
 from audit.models import AuditLogEntry
 from fleet.schedules import today_local
 from rentals.billing import cost_between
-from rentals.models import VehicleRental
-from rentals.serializers import VehicleRentalSerializer
+from rentals.models import RentalDayException, VehicleRental
+from rentals.serializers import (
+    RentalDayExceptionInputSerializer,
+    RentalDayExceptionSerializer,
+    VehicleRentalSerializer,
+)
 
 
 class VehicleRentalViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
-    queryset = VehicleRental.objects.select_related("driver").all()
+    queryset = VehicleRental.objects.select_related("driver").prefetch_related("exceptions").all()
     serializer_class = VehicleRentalSerializer
     filterset_fields = ["status", "basis", "with_driver", "department"]
     search_fields = ["rental_number", "vendor", "registration_number", "purpose", "destination"]
@@ -26,6 +31,8 @@ class VehicleRentalViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
         close=any_of("rentals.edit"),
         cancel=any_of("rentals.edit"),
         cost=can_read("rentals"),
+        exceptions=any_of("rentals.edit"),
+        exception=any_of("rentals.edit"),
     )
 
     def _audit(self, request, transaction: str, previous: str = "", new: str = "") -> None:
@@ -138,3 +145,79 @@ class VehicleRentalViewSet(PermissionRulesMixin, viewsets.ModelViewSet):
                 ],
             }
         )
+
+    @action(detail=True, methods=["post"])
+    def exceptions(self, request, pk=None):
+        """Marks a day that did not go as the hire's pattern says.
+
+        Write-only: exceptions are read nested on the rental itself
+        (VehicleRentalSerializer.exceptions), so anyone who may read a hire
+        sees which days deviated, while only rentals.edit may add one.
+
+        Closed once the hire is — a finished or cancelled rental's day record
+        is what was billed, and a day added to it afterwards would quietly
+        change a figure somebody has already paid.
+        """
+        rental = self.get_object()
+        if rental.status != VehicleRental.Status.ACTIVE:
+            return Response(
+                {
+                    "detail": (
+                        f"This rental is {rental.get_status_display().lower()} — "
+                        "its day record can no longer change."
+                    ),
+                    "status": rental.status,
+                },
+                status=409,
+            )
+
+        serializer = RentalDayExceptionInputSerializer(data=request.data, context={"rental": rental})
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        # update_or_create, not create: marking the same day twice is someone
+        # correcting it ("half day, not a no-show"), and a 409 there would
+        # make them delete a row to change their mind.
+        day_exception, created = RentalDayException.objects.update_or_create(
+            rental=rental,
+            date=data["date"],
+            defaults={
+                "action": data["action"],
+                "substitute_registration_number": data["substitute_registration_number"],
+                "reason": data["reason"],
+                "created_by": request.user if request.user.is_authenticated else None,
+            },
+        )
+        self._audit(
+            request,
+            f"Rental day marked — {rental.rental_number}",
+            previous=f"{data['date']}",
+            new=day_exception.get_action_display(),
+        )
+        return Response(RentalDayExceptionSerializer(day_exception).data, status=201 if created else 200)
+
+    @action(detail=True, methods=["delete"], url_path=r"exceptions/(?P<exception_id>[^/]+)")
+    def exception(self, request, pk=None, exception_id=None):
+        """Drops a day exception, putting that date back on the hire's normal
+        pattern. Same window as adding one."""
+        rental = self.get_object()
+        if rental.status != VehicleRental.Status.ACTIVE:
+            return Response(
+                {
+                    "detail": (
+                        f"This rental is {rental.get_status_display().lower()} — "
+                        "its day record can no longer change."
+                    ),
+                    "status": rental.status,
+                },
+                status=409,
+            )
+        day_exception = get_object_or_404(RentalDayException, pk=exception_id, rental=rental)
+        self._audit(
+            request,
+            f"Rental day unmarked — {rental.rental_number}",
+            previous=f"{day_exception.date} {day_exception.get_action_display()}",
+            new="back to normal",
+        )
+        day_exception.delete()
+        return Response(status=204)

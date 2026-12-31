@@ -159,3 +159,68 @@ class VehicleRental(models.Model):
 
     def __str__(self) -> str:
         return f"{self.rental_number} — {self.registration_number}"
+
+
+class RentalDayException(models.Model):
+    """One day a per-day hire did not go as the pattern says.
+
+    A standing hire's operating weekdays ARE its usage record: a van that
+    turns up every weekday needs nothing keyed in, and 26 hand-entered rows a
+    month is why nobody fills these systems in. Only the days that deviated
+    are rows here — the same bargain TripScheduleException strikes with
+    TripSchedule, and for the same reason.
+
+    `NOT_PROVIDED` is the one that earns the table. The van did not come,
+    staff were left standing, and it must not be billed; without somewhere to
+    say so the only options were to pay for it or to quietly edit the hire's
+    dates and lose the fact it happened.
+
+    `SUBSTITUTE_VEHICLE` is why a swapped car needs no table of its own: the
+    hire ran and is charged exactly as it would have been, against a different
+    plate for that one day.
+    """
+
+    class Action(models.TextChoices):
+        NOT_PROVIDED = "not_provided", "Vehicle not provided"
+        HALF_DAY = "half_day", "Half day"
+        EXTRA_DAY = "extra_day", "Extra day"
+        SUBSTITUTE_VEHICLE = "substitute", "Different vehicle"
+
+    #: What each action charges for that one day, as a share of the daily
+    #: rate. Read by rentals/billing.py, which asks every date in a window
+    #: what fraction of a day it is owed for — so a day's charge is decided in
+    #: exactly one place rather than by a chain of if-statements per caller.
+    #: SUBSTITUTE_VEHICLE is absent on purpose: it changes the plate, not the
+    #: money, so it falls through to whatever the pattern already said.
+    CHARGED_FRACTION = {
+        Action.NOT_PROVIDED: 0,
+        Action.HALF_DAY: 0.5,
+        Action.EXTRA_DAY: 1,
+    }
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    rental = models.ForeignKey(VehicleRental, on_delete=models.CASCADE, related_name="exceptions")
+    date = models.DateField()
+    action = models.CharField(max_length=15, choices=Action.choices)
+    #: Only meaningful with SUBSTITUTE_VEHICLE. Free text like the hire's own
+    #: registration_number, and just as half-remembered.
+    substitute_registration_number = models.CharField(max_length=32, blank=True, default="")
+    #: Why. Usually the whole value of the row in a dispute, so it is asked
+    #: for — but never required, because a day that went unrecorded for want
+    #: of a sentence is worse than a day recorded without one.
+    reason = models.CharField(max_length=255, blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-date"]
+        constraints = [
+            # A day either went a certain way or it didn't. Two rows for one
+            # date would make the charge depend on which was read first.
+            models.UniqueConstraint(fields=["rental", "date"], name="unique_rental_exception_per_day"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.rental.rental_number} — {self.date} {self.action}"

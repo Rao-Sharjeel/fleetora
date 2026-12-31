@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { type ColumnDef } from "@tanstack/react-table";
-import { CircleSlash, Pencil, Plus, SquareCheck, Trash2, UserRound, UserRoundX } from "lucide-react";
+import { CalendarDays, CircleSlash, Pencil, Plus, SquareCheck, Trash2, UserRound, UserRoundX } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/shared/page-header";
 import { DataTable } from "@/components/shared/data-table";
@@ -9,9 +9,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useCloseRental, useDeleteRental, useRentals } from "@/features/rentals/hooks";
 import { RentalFormDialog } from "@/features/rentals/components/rental-form-dialog";
+import { RentalDaysDialog } from "@/features/rentals/components/rental-days-dialog";
 import { isRunning } from "@/services/rentals.service";
 import type { VehicleRental } from "@/types";
 import { formatCurrency, formatDate } from "@/lib/formatters";
+import { cn } from "@/lib/utils";
 import { useCan } from "@/hooks/use-session";
 
 /** What the rent covers, in the fewest words that stay unambiguous on a row. */
@@ -36,6 +38,7 @@ export function RentalsPage() {
   const can = useCan();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<VehicleRental | null>(null);
+  const [daysOf, setDaysOf] = useState<VehicleRental | null>(null);
 
   function openAdd() {
     setEditing(null);
@@ -130,7 +133,7 @@ export function RentalsPage() {
       header: "Status",
       cell: ({ getValue }) => <StatusBadge status={getValue<VehicleRental["status"]>() as never} />,
     },
-    ...(canEdit || canDelete
+    ...(canEdit || canDelete || rentals.some((r) => r.basis === "daily")
       ? [
           {
             id: "actions",
@@ -162,6 +165,25 @@ export function RentalsPage() {
                         <CircleSlash className="h-4 w-4 text-destructive" />
                       </Button>
                     </>
+                  )}
+                  {/* Only a per-day hire has days to mark; a whole-trip rent
+                      is charged once. Opens read-only on a closed hire —
+                      what was billed stays readable, and the API refuses a
+                      change to it. */}
+                  {rental.basis === "daily" && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label="Days"
+                      onClick={() => setDaysOf(rental)}
+                    >
+                      <CalendarDays
+                        className={cn(
+                          "h-4 w-4",
+                          rental.exceptions?.length ? "text-warning" : "text-muted-foreground",
+                        )}
+                      />
+                    </Button>
                   )}
                   {canEdit && (
                     <Button variant="ghost" size="icon" aria-label="Edit rental" onClick={() => openEdit(rental)}>
@@ -207,6 +229,17 @@ export function RentalsPage() {
         emptyLabel="No rented vehicles recorded yet."
       />
       <RentalFormDialog open={dialogOpen} onOpenChange={setDialogOpen} rental={editing} />
+      <RentalDaysDialog
+        // Keyed so the mark-a-day fields start empty every time it opens,
+        // instead of being cleared by an effect after the fact.
+        key={daysOf?.id ?? "none"}
+        open={daysOf !== null}
+        onOpenChange={(open) => !open && setDaysOf(null)}
+        // Read back off the list, so marking a day updates what the dialog
+        // shows without closing and reopening it.
+        rental={daysOf ? (rentals.find((r) => r.id === daysOf.id) ?? daysOf) : null}
+        canEdit={canEdit && daysOf?.status === "active"}
+      />
     </div>
   );
 }

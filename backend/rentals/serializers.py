@@ -1,7 +1,65 @@
 from rest_framework import serializers
 
+from fleet.schedules import today_local
+
 from fleet.models import Driver
-from rentals.models import VehicleRental
+from rentals.models import RentalDayException, VehicleRental
+
+
+class RentalDayExceptionSerializer(serializers.ModelSerializer):
+    """Read shape for a day that did not go as the pattern says. Written
+    through RentalDayExceptionInputSerializer, which knows the rental."""
+
+    class Meta:
+        model = RentalDayException
+        fields = [
+            "id",
+            "date",
+            "action",
+            "substitute_registration_number",
+            "reason",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class RentalDayExceptionInputSerializer(serializers.Serializer):
+    """Write shape. The rental comes from the URL, not the body — a day
+    exception has no meaning apart from the hire it belongs to."""
+
+    date = serializers.DateField()
+    action = serializers.ChoiceField(choices=RentalDayException.Action.choices)
+    substitute_registration_number = serializers.CharField(
+        max_length=32, required=False, allow_blank=True, default=""
+    )
+    reason = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+
+    def validate(self, attrs):
+        rental = self.context["rental"]
+
+        # A whole-trip rent is not counted in days, so there is no day to make
+        # an exception of. Allowing one would put a row on the record that
+        # changes nothing and reads as though it should.
+        if rental.basis == VehicleRental.Basis.TRIP:
+            raise serializers.ValidationError(
+                {"detail": "A whole-trip rental is charged once — it has no days to mark."}
+            )
+
+        day = attrs["date"]
+        if day < rental.start_date:
+            raise serializers.ValidationError({"date": "That date is before the hire started."})
+        if rental.end_date and day > rental.end_date:
+            raise serializers.ValidationError({"date": "That date is after the hire ended."})
+        # An open-ended hire is only charged to today, so a day beyond it
+        # would be recorded and then never counted — worse than refused.
+        if not rental.end_date and day > today_local():
+            raise serializers.ValidationError({"date": "That date has not happened yet."})
+
+        if attrs["action"] != RentalDayException.Action.SUBSTITUTE_VEHICLE:
+            # Keeping a plate against "vehicle not provided" would say a car
+            # both did and did not turn up.
+            attrs["substitute_registration_number"] = ""
+        return attrs
 
 
 class VehicleRentalSerializer(serializers.ModelSerializer):
@@ -9,7 +67,8 @@ class VehicleRentalSerializer(serializers.ModelSerializer):
         source="driver", queryset=Driver.objects.all(), required=False, allow_null=True
     )
     # Derived, never stored — see VehicleRental.total_amount.
-    billable_days = serializers.IntegerField(read_only=True)
+    billable_days = serializers.DecimalField(max_digits=7, decimal_places=1, read_only=True)
+    exceptions = RentalDayExceptionSerializer(many=True, read_only=True)
     total_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
 
     class Meta:
@@ -38,6 +97,7 @@ class VehicleRentalSerializer(serializers.ModelSerializer):
             "remarks",
             "billable_days",
             "total_amount",
+            "exceptions",
             "created_at",
         ]
         # status moves through the close/cancel actions, never by writing the

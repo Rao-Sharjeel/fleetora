@@ -429,6 +429,24 @@ export type RentalBasis = "trip" | "daily";
 
 export type RentalStatus = "active" | "completed" | "cancelled";
 
+/** What happened on a day a per-day hire did not run to its pattern. */
+export type RentalDayAction = "not_provided" | "half_day" | "extra_day" | "substitute";
+
+/**
+ * One day a per-day hire deviated. The hire's operating weekdays are the
+ * usage record, so only the days that went differently are rows — normal
+ * days are keyed in nowhere.
+ */
+export interface RentalDayException {
+  id: string;
+  date: string;
+  action: RentalDayAction;
+  /** Only ever set with action "substitute". */
+  substituteRegistrationNumber?: string;
+  reason?: string;
+  createdAt: string;
+}
+
 /**
  * A vehicle hired in from outside — the staff pick & drop van, or a one-off
  * run whose rent was settled in one figure.
@@ -468,8 +486,12 @@ export interface VehicleRental {
   status: RentalStatus;
   closedReason?: string;
   remarks?: string;
-  /** Server-derived, never sent: 0 for a whole-trip rent, which isn't counted in days. */
+  /** Server-derived, never sent: 0 for a whole-trip rent, which isn't counted
+   * in days. Fractional — a half day is a real thing a vendor bills for. */
   billableDays: number;
+  /** The days that deviated. Normal days are not listed, because they are
+   * not recorded: the operating weekdays say them. */
+  exceptions: RentalDayException[];
   /** Server-derived: the rent itself for a trip, rate x days for a daily hire. */
   totalAmount: number;
   createdAt: string;

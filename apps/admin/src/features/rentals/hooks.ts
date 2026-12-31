@@ -6,8 +6,11 @@ import {
   deleteRental,
   getRentalCost,
   listRentals,
+  markRentalDay,
+  unmarkRentalDay,
   updateRental,
   type CreateRentalPayload,
+  type MarkRentalDayPayload,
   type UpdateRentalPayload,
 } from "@/services/rentals.service";
 
@@ -56,5 +59,26 @@ export function useRentalCost(from: string, to: string) {
   return useQuery({
     queryKey: ["rentals", "cost", from, to],
     queryFn: () => getRentalCost(from, to),
+  });
+}
+
+/** Marking or unmarking a day changes the hire's day count, its total, and
+ * what the Reports screen says transport cost — all of which come off the
+ * same query key. */
+export function useMarkRentalDay() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ rentalId, payload }: { rentalId: string; payload: MarkRentalDayPayload }) =>
+      markRentalDay(rentalId, payload),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["rentals"] }),
+  });
+}
+
+export function useUnmarkRentalDay() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ rentalId, exceptionId }: { rentalId: string; exceptionId: string }) =>
+      unmarkRentalDay(rentalId, exceptionId),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["rentals"] }),
   });
 }

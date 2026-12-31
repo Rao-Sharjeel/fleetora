@@ -197,13 +197,10 @@ class RentalAccessTests(RentalTestCase):
         self.assertEqual(response.status_code, 200)
 
 
-class RentalCostTests(RentalTestCase):
-    """What hired-in vehicles cost over a reporting window.
-
-    Served from the API rather than worked out on the Reports screen so the
-    day rule has one implementation — phase 2's day exceptions then reach
-    every figure that quotes a rental cost without changing any of them.
-    """
+class DailyRentalHelpers(RentalTestCase):
+    """Fixtures for the per-day hire the cost and day-exception tests work
+    on. No tests of its own, so a sibling class can take the helpers without
+    inheriting — and re-running — somebody else's assertions."""
 
     def make(self, **fields):
         body = {
@@ -217,8 +214,26 @@ class RentalCostTests(RentalTestCase):
         body.update(fields)
         return VehicleRental.objects.create(**body)
 
+    def mark(self, rental, day, action, **extra):
+        return self.as_user(self.admin).post(
+            f"/api/rentals/{rental.id}/exceptions/", {"date": str(day), "action": action, **extra}, format="json"
+        )
+
+    def days(self, rental):
+        response = self.as_user(self.admin).get(f"/api/rentals/{rental.id}/")
+        return Decimal(response.data["billable_days"])
+
     def cost(self, start="2026-06-01", end="2026-06-30"):
         return self.as_user(self.admin).get(f"/api/rentals/cost/?from={start}&to={end}")
+
+
+class RentalCostTests(DailyRentalHelpers):
+    """What hired-in vehicles cost over a reporting window.
+
+    Served from the API rather than worked out on the Reports screen so the
+    day rule has one implementation — the day exceptions below then reach
+    every figure that quotes a rental cost without changing any of them.
+    """
 
     def test_a_daily_hire_is_charged_only_for_days_inside_the_window(self):
         self.make(start_date=date(2026, 5, 20), end_date=date(2026, 6, 3))
@@ -264,3 +279,151 @@ class RentalCostTests(RentalTestCase):
             "/api/rentals/cost/?from=2026-06-01&to=2026-06-30"
         )
         self.assertEqual(response.status_code, 200)
+
+
+class RentalDayExceptionTests(DailyRentalHelpers):
+    """Days a per-day hire did not go as its pattern says.
+
+    The operating weekdays are the usage record, so a hire that runs normally
+    needs nothing keyed in. These tests pin what each exception does to the
+    charge, and that the arithmetic still comes out of one place.
+    """
+
+    def make(self, **fields):
+        # These work on a hire with a known five-day span, unlike the
+        # open-ended one the cost tests use.
+        fields.setdefault("end_date", date(2026, 6, 5))
+        return super().make(**fields)
+
+    def test_a_hire_that_ran_normally_needs_nothing_keyed_in(self):
+        # Five days, five charged, zero rows. This is the whole bargain.
+        rental = self.make()
+        self.assertEqual(self.days(rental), Decimal("5"))
+        self.assertEqual(rental.exceptions.count(), 0)
+
+    def test_a_day_the_vehicle_never_came_is_not_charged(self):
+        rental = self.make()
+        response = self.mark(rental, date(2026, 6, 3), "not_provided", reason="No van sent")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.days(rental), Decimal("4"))
+
+    def test_a_half_day_is_charged_at_half(self):
+        rental = self.make()
+        self.mark(rental, date(2026, 6, 3), "half_day")
+        self.assertEqual(self.days(rental), Decimal("4.5"))
+
+    def test_a_day_worked_outside_the_pattern_is_added(self):
+        # Mon-Fri hire; the 6th is a Saturday it was asked to run.
+        rental = self.make(start_date=date(2026, 6, 1), end_date=date(2026, 6, 7), operating_weekdays=[0, 1, 2, 3, 4])
+        self.assertEqual(self.days(rental), Decimal("5"))
+        self.mark(rental, date(2026, 6, 6), "extra_day", reason="Weekend shift")
+        self.assertEqual(self.days(rental), Decimal("6"))
+
+    def test_a_substitute_vehicle_changes_the_plate_not_the_money(self):
+        rental = self.make()
+        response = self.mark(
+            rental, date(2026, 6, 3), "substitute", substituteRegistrationNumber="LEB-7788", reason="Van broke down"
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.days(rental), Decimal("5"))
+        self.assertEqual(response.data["substitute_registration_number"], "LEB-7788")
+
+    def test_a_plate_is_not_kept_against_a_day_nothing_turned_up(self):
+        # Otherwise the row would say a car both did and did not come.
+        rental = self.make()
+        response = self.mark(rental, date(2026, 6, 3), "not_provided", substituteRegistrationNumber="LEB-7788")
+        self.assertEqual(response.data["substitute_registration_number"], "")
+
+    def test_marking_the_same_day_again_corrects_it(self):
+        rental = self.make()
+        self.mark(rental, date(2026, 6, 3), "not_provided")
+        response = self.mark(rental, date(2026, 6, 3), "half_day")
+        # A correction, not a conflict — somebody changing their mind should
+        # not have to delete a row first.
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(rental.exceptions.count(), 1)
+        self.assertEqual(self.days(rental), Decimal("4.5"))
+
+    def test_dropping_an_exception_puts_the_day_back_on_the_pattern(self):
+        rental = self.make()
+        marked = self.mark(rental, date(2026, 6, 3), "not_provided").data
+        response = self.as_user(self.admin).delete(f"/api/rentals/{rental.id}/exceptions/{marked['id']}/")
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(self.days(rental), Decimal("5"))
+
+    def test_exceptions_are_read_back_on_the_rental(self):
+        rental = self.make()
+        self.mark(rental, date(2026, 6, 3), "not_provided", reason="No van sent")
+        response = self.as_user(self.admin).get(f"/api/rentals/{rental.id}/")
+        self.assertEqual(len(response.data["exceptions"]), 1)
+        self.assertEqual(response.data["exceptions"][0]["reason"], "No van sent")
+
+
+class RentalDayExceptionRulesTests(DailyRentalHelpers):
+    """Where a day exception is refused."""
+
+    def make(self, **fields):
+        fields.setdefault("end_date", date(2026, 6, 5))
+        return super().make(**fields)
+
+    def test_a_whole_trip_rental_has_no_days_to_mark(self):
+        rental = self.make(basis=VehicleRental.Basis.TRIP, end_date=None, status=VehicleRental.Status.ACTIVE)
+        response = self.mark(rental, date(2026, 6, 1), "not_provided")
+        self.assertEqual(response.status_code, 400)
+
+    def test_a_date_outside_the_hire_is_refused(self):
+        rental = self.make()
+        self.assertEqual(self.mark(rental, date(2026, 5, 31), "not_provided").status_code, 400)
+        self.assertEqual(self.mark(rental, date(2026, 6, 6), "not_provided").status_code, 400)
+
+    def test_a_day_that_has_not_happened_yet_is_refused_on_an_open_hire(self):
+        # An open-ended hire is only charged to today, so a future day would
+        # be recorded and then never counted.
+        rental = self.make(start_date=today_local() - timedelta(days=2), end_date=None)
+        response = self.mark(rental, today_local() + timedelta(days=1), "not_provided")
+        self.assertEqual(response.status_code, 400)
+
+    def test_a_closed_rental_s_day_record_cannot_change(self):
+        rental = self.make()
+        marked = self.mark(rental, date(2026, 6, 3), "not_provided").data
+        self.as_user(self.admin).post(f"/api/rentals/{rental.id}/close/", {}, format="json")
+        # What was billed stays what was billed.
+        self.assertEqual(self.mark(rental, date(2026, 6, 4), "not_provided").status_code, 409)
+        response = self.as_user(self.admin).delete(f"/api/rentals/{rental.id}/exceptions/{marked['id']}/")
+        self.assertEqual(response.status_code, 409)
+
+    def test_marking_a_day_needs_the_edit_permission(self):
+        rental = self.make()
+        viewer = self.staff("dayviewer", ["rentals.view"])
+        response = self.as_user(viewer).post(
+            f"/api/rentals/{rental.id}/exceptions/", {"date": "2026-06-03", "action": "not_provided"}, format="json"
+        )
+        self.assertEqual(response.status_code, 403)
+
+
+class RentalCostWithExceptionsTests(DailyRentalHelpers):
+    """Exceptions reach the reported cost without the report knowing about
+    them — the point of keeping the day rule in one place."""
+
+    def test_a_day_the_van_never_came_drops_out_of_the_reported_cost(self):
+        rental = self.make(start_date=date(2026, 6, 1), end_date=date(2026, 6, 5))
+        self.assertEqual(Decimal(self.cost().data["total"]), Decimal("5000"))
+        self.as_user(self.admin).post(
+            f"/api/rentals/{rental.id}/exceptions/", {"date": "2026-06-03", "action": "not_provided"}, format="json"
+        )
+        self.assertEqual(Decimal(self.cost().data["total"]), Decimal("4000"))
+
+    def test_a_half_day_is_half_a_day_of_cost(self):
+        rental = self.make(start_date=date(2026, 6, 1), end_date=date(2026, 6, 5))
+        self.as_user(self.admin).post(
+            f"/api/rentals/{rental.id}/exceptions/", {"date": "2026-06-03", "action": "half_day"}, format="json"
+        )
+        self.assertEqual(Decimal(self.cost().data["total"]), Decimal("4500"))
+
+    def test_an_exception_outside_the_window_does_not_change_it(self):
+        rental = self.make(start_date=date(2026, 6, 1), end_date=date(2026, 7, 31))
+        self.as_user(self.admin).post(
+            f"/api/rentals/{rental.id}/exceptions/", {"date": "2026-07-10", "action": "not_provided"}, format="json"
+        )
+        # June is unaffected by a July no-show.
+        self.assertEqual(Decimal(self.cost().data["total"]), Decimal("30000"))
