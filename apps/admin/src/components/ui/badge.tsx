@@ -27,9 +27,9 @@ const dotVariants: Record<string, string> = {
   default: "bg-primary",
   secondary: "bg-secondary",
   accent: "bg-accent",
-  success: "bg-success shadow-[0_0_6px_hsl(var(--success)/0.8)]",
-  warning: "bg-warning shadow-[0_0_6px_hsl(var(--warning)/0.8)]",
-  destructive: "bg-destructive shadow-[0_0_6px_hsl(var(--destructive)/0.8)]",
+  success: "bg-success",
+  warning: "bg-warning",
+  destructive: "bg-destructive",
   outline: "bg-foreground/40",
   muted: "bg-muted-foreground/50",
 };
@@ -37,10 +37,14 @@ const dotVariants: Record<string, string> = {
 export interface BadgeProps
   extends React.HTMLAttributes<HTMLDivElement>,
     VariantProps<typeof badgeVariants> {
+  /** Off by default. The variant already colours the whole pill, so a dot
+   * inside it repeats what the label and the colour have both said — which
+   * is why nearly every caller was passing dot={false}. Opt in where the dot
+   * genuinely carries something the text does not. */
   dot?: boolean;
 }
 
-function Badge({ className, variant = "default", dot = true, children, ...props }: BadgeProps) {
+function Badge({ className, variant = "default", dot = false, children, ...props }: BadgeProps) {
   return (
     <div className={cn(badgeVariants({ variant }), className)} {...props}>
       {dot && <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dotVariants[variant ?? "default"])} />}
