@@ -168,7 +168,9 @@ export function RentalDaysDialog({ open, onOpenChange, rental, canEdit }: Rental
                 <div className="flex flex-col gap-1">
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-medium">{formatDate(exception.date)}</span>
-                    <Badge variant={ACTION_TONE[exception.action]}>{ACTION_LABEL[exception.action]}</Badge>
+                    <Badge variant={ACTION_TONE[exception.action]} dot={false}>
+                      {ACTION_LABEL[exception.action]}
+                    </Badge>
                   </div>
                   {exception.substituteRegistrationNumber && (
                     <span className="text-xs text-muted-foreground">

@@ -1,11 +1,10 @@
 import { useState } from "react";
 import { type ColumnDef } from "@tanstack/react-table";
-import { CalendarDays, CircleSlash, Pencil, Plus, SquareCheck, Trash2, UserRound, UserRoundX } from "lucide-react";
+import { CalendarDays, CircleSlash, Pencil, Plus, SquareCheck, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/shared/page-header";
 import { DataTable } from "@/components/shared/data-table";
 import { StatusBadge } from "@/components/shared/status-badge";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useCloseRental, useDeleteRental, useRentals } from "@/features/rentals/hooks";
 import { RentalFormDialog } from "@/features/rentals/components/rental-form-dialog";
@@ -94,18 +93,12 @@ export function RentalsPage() {
       ),
     },
     {
+      // Plain text, like Purpose and Department: whether a hire came with a
+      // driver is an attribute of it, not a status, and Badge here is the
+      // status pill — uppercase, with a dot of its own.
       accessorKey: "withDriver",
       header: "Driver",
-      cell: ({ row }) =>
-        row.original.withDriver ? (
-          <Badge variant="secondary" className="gap-1">
-            <UserRound className="h-3 w-3" /> With driver
-          </Badge>
-        ) : (
-          <Badge variant="muted" className="gap-1">
-            <UserRoundX className="h-3 w-3" /> Self-drive
-          </Badge>
-        ),
+      cell: ({ row }) => (row.original.withDriver ? "With driver" : "Self-drive"),
     },
     { accessorKey: "purpose", header: "Purpose" },
     {
