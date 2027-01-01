@@ -21,17 +21,17 @@ from tenants.models import Tenant
 
 DRIVERS = [
     dict(
-        employee_id="EMP-101", name="Muhammad Aslam", cnic="35201-1234567-1", mobile="0300-1234567",
+        employee_id="EMP-101", company_id_code="CARD-101", name="Muhammad Aslam", cnic="35201-1234567-1", mobile="0300-1234567",
         licence_number="DL-88213", licence_category="LTV", licence_expiry="2027-03-10",
         department="Transport", status=Driver.Status.ACTIVE,
     ),
     dict(
-        employee_id="EMP-102", name="Imran", cnic="35201-7654321-2", mobile="0301-7654321",
+        employee_id="EMP-102", company_id_code="CARD-102", name="Imran", cnic="35201-7654321-2", mobile="0301-7654321",
         licence_number="DL-55120", licence_category="LTV", licence_expiry="2026-09-30",
         department="Procurement", status=Driver.Status.ACTIVE,
     ),
     dict(
-        employee_id="EMP-103", name="Kashif Mahmood", cnic="35201-1122334-3", mobile="0302-1122334",
+        employee_id="EMP-103", company_id_code="CARD-103", name="Kashif Mahmood", cnic="35201-1122334-3", mobile="0302-1122334",
         licence_number="DL-33021", licence_category="HTV", licence_expiry="2026-10-05",
         department="Warehouse", status=Driver.Status.ACTIVE,
     ),
@@ -39,12 +39,12 @@ DRIVERS = [
 
 GUARDS = [
     dict(
-        guard_id="GRD-1025", name="Muhammad Ali", cnic="35201-9876543-1", mobile="0300-9876543",
+        guard_id="GRD-1025", company_id_code="CARD-1025", name="Muhammad Ali", cnic="35201-9876543-1", mobile="0300-9876543",
         department="Security", assigned_gate_code="GATE-01", duty_shift="Day (08:00 - 20:00)",
         guard_type="Security Guard", authorized_exit=True, authorized_in=True, status=Guard.Status.ACTIVE,
     ),
     dict(
-        guard_id="GRD-1026", name="Ali Hassan", cnic="35201-9876543-2", mobile="0301-9876543",
+        guard_id="GRD-1026", company_id_code="CARD-1026", name="Ali Hassan", cnic="35201-9876543-2", mobile="0301-9876543",
         department="Security", assigned_gate_code="GATE-02", duty_shift="Night (20:00 - 08:00)",
         guard_type="Security Guard", authorized_exit=True, authorized_in=True, status=Guard.Status.ACTIVE,
     ),
