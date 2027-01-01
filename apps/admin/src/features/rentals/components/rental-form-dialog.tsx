@@ -173,156 +173,105 @@ export function RentalFormDialog({ open, onOpenChange, rental }: RentalFormDialo
       toast.error(err instanceof Error ? err.message : "Failed to save rental.");
     }
   }
-
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto">
+      {/* A six-column grid, not two: every field of a rental fits on six rows
+          at this width, so the whole record is visible at once and the dialog
+          never becomes a scrollable column. Fields claim two columns (a third
+          of the row) or three (a half), which is what keeps short inputs like
+          a date from each eating a row of their own. The max-height is a floor
+          for very short windows, not the normal path. */}
+      <DialogContent className="max-h-[92vh] max-w-4xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{rental ? `Edit ${rental.rentalNumber}` : "Record a Rented Vehicle"}</DialogTitle>
         </DialogHeader>
-        <form key={rental?.id ?? "new"} onSubmit={form.handleSubmit(onSubmit)} className="flex flex-col gap-4">
-          <FormField label="How is the rent agreed?">
-            <div className="grid grid-cols-2 gap-2">
-              {(
-                [
-                  { value: "trip", title: "Whole trip", hint: "One run, rent agreed once" },
-                  { value: "daily", title: "Per day", hint: "Standing hire, rate per day" },
-                ] as const
-              ).map((option) => (
-                <button
-                  type="button"
-                  key={option.value}
-                  aria-pressed={values.basis === option.value}
-                  onClick={() => form.setValue("basis", option.value, { shouldValidate: true })}
-                  className={cn(
-                    "rounded-md border p-3 text-left transition-colors",
-                    values.basis === option.value
-                      ? "border-primary bg-primary/10"
-                      : "border-input hover:border-primary/40 hover:bg-muted",
-                  )}
-                >
-                  <div className="text-sm font-medium">{option.title}</div>
-                  <div className="text-xs text-muted-foreground">{option.hint}</div>
-                </button>
-              ))}
-            </div>
-          </FormField>
-
-          <FormField label="Rented From" error={form.formState.errors.vendor?.message}>
-            <Input {...form.register("vendor")} placeholder="e.g. Rahat Rent A Car" />
-          </FormField>
-
-          <FormField
-            label="Registration Number"
-            error={form.formState.errors.registrationNumber?.message}
-          >
-            <Input {...form.register("registrationNumber")} placeholder="e.g. LEA-4211" />
-          </FormField>
-
-          <FormField label="Driver">
-            <div className="grid grid-cols-2 gap-2">
-              {(
-                [
-                  { value: "yes", label: "With driver" },
-                  { value: "no", label: "Self-drive" },
-                ] as const
-              ).map((option) => (
-                <button
-                  type="button"
-                  key={option.value}
-                  aria-pressed={values.withDriver === option.value}
-                  onClick={() => form.setValue("withDriver", option.value, { shouldValidate: true })}
-                  className={cn(
-                    "h-10 rounded-md border text-sm font-medium transition-colors",
-                    values.withDriver === option.value
-                      ? "border-primary bg-primary/10 text-primary"
-                      : "border-input text-muted-foreground hover:border-primary/40 hover:bg-muted",
-                  )}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
-          </FormField>
-
-          {values.withDriver === "yes" ? (
-            <div className="grid grid-cols-2 gap-3">
-              <FormField label="Driver Name (optional)">
-                <Input {...form.register("vendorDriverName")} placeholder="The vendor's driver" />
-              </FormField>
-              <FormField label="Driver Mobile (optional)">
-                <Input {...form.register("vendorDriverMobile")} placeholder="e.g. 0300-1234567" />
-              </FormField>
-            </div>
-          ) : (
-            <FormField label="Our Driver (optional)">
-              <Select
-                value={values.driverId || NONE}
-                onValueChange={(v) => form.setValue("driverId", v === NONE ? "" : v)}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Whoever is free that day" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE}>Not recorded / varies</SelectItem>
-                  {drivers.map((d) => (
-                    <SelectItem key={d.id} value={d.id}>
-                      {d.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </FormField>
-          )}
-
-          <FormField label="Purpose" error={form.formState.errors.purpose?.message}>
-            <Input {...form.register("purpose")} placeholder="e.g. Staff pick & drop" />
-          </FormField>
-
-          <FormField label={isDaily ? "Rate Per Day (PKR)" : "Total Rent (PKR)"} error={form.formState.errors.rate?.message}>
-            <Input type="number" min="1" step="0.01" {...form.register("rate")} />
-          </FormField>
-
-          <div className="grid grid-cols-2 gap-3">
-            <FormField label={isDaily ? "Start Date" : "Date"} error={form.formState.errors.startDate?.message}>
-              <Input type="date" {...form.register("startDate")} />
-            </FormField>
-            <FormField
-              label={isDaily ? "End Date (optional)" : "End Date (optional)"}
-              error={form.formState.errors.endDate?.message}
-              hint={isDaily ? "Leave blank while the hire is still running" : "Only for a multi-day run"}
-            >
-              <Input type="date" {...form.register("endDate")} />
+        <form
+          key={rental?.id ?? "new"}
+          onSubmit={form.handleSubmit(onSubmit)}
+          className="grid grid-cols-1 gap-x-4 gap-y-3 sm:grid-cols-6"
+        >
+          {/* The two questions that change what the rest of the form means,
+              side by side on one row. Both are two-line, so the row stays even. */}
+          <div className="sm:col-span-3">
+            <FormField label="How is the rent agreed?">
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    { value: "trip", title: "Whole trip", hint: "Rent agreed once" },
+                    { value: "daily", title: "Per day", hint: "Standing hire" },
+                  ] as const
+                ).map((option) => (
+                  <button
+                    type="button"
+                    key={option.value}
+                    aria-pressed={values.basis === option.value}
+                    onClick={() => form.setValue("basis", option.value, { shouldValidate: true })}
+                    className={cn(
+                      "rounded-md border px-3 py-1.5 text-left transition-colors",
+                      values.basis === option.value
+                        ? "border-primary bg-primary/10"
+                        : "border-input hover:border-primary/40 hover:bg-muted",
+                    )}
+                  >
+                    <div className="text-sm font-medium">{option.title}</div>
+                    <div className="text-xs text-muted-foreground">{option.hint}</div>
+                  </button>
+                ))}
+              </div>
             </FormField>
           </div>
 
-          {isDaily && (
-            <FormField label="Days It Runs (optional)" hint="Leave all unpicked to charge every day">
-              <div className="flex flex-wrap gap-1.5">
-                {WEEKDAYS.map((day) => {
-                  const active = values.operatingWeekdays.includes(day.value);
-                  return (
-                    <button
-                      type="button"
-                      key={day.value}
-                      onClick={() => toggleWeekday(day.value)}
-                      aria-pressed={active}
-                      className={cn(
-                        "h-9 w-12 rounded-md border text-xs font-medium transition-colors",
-                        active
-                          ? "border-primary bg-primary/10 text-primary"
-                          : "border-input text-muted-foreground hover:border-primary/40 hover:bg-muted",
-                      )}
-                    >
-                      {day.label}
-                    </button>
-                  );
-                })}
+          <div className="sm:col-span-3">
+            <FormField label="Driver">
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    { value: "yes", title: "With driver", hint: "The vendor's man" },
+                    { value: "no", title: "Self-drive", hint: "Our staff drive" },
+                  ] as const
+                ).map((option) => (
+                  <button
+                    type="button"
+                    key={option.value}
+                    aria-pressed={values.withDriver === option.value}
+                    onClick={() => form.setValue("withDriver", option.value, { shouldValidate: true })}
+                    className={cn(
+                      "rounded-md border px-3 py-1.5 text-left transition-colors",
+                      values.withDriver === option.value
+                        ? "border-primary bg-primary/10"
+                        : "border-input hover:border-primary/40 hover:bg-muted",
+                    )}
+                  >
+                    <div className="text-sm font-medium">{option.title}</div>
+                    <div className="text-xs text-muted-foreground">{option.hint}</div>
+                  </button>
+                ))}
               </div>
             </FormField>
-          )}
+          </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="sm:col-span-2">
+            <FormField label="Rented From" error={form.formState.errors.vendor?.message}>
+              <Input {...form.register("vendor")} placeholder="e.g. Rahat Rent A Car" />
+            </FormField>
+          </div>
+          <div className="sm:col-span-2">
+            <FormField label="Registration Number" error={form.formState.errors.registrationNumber?.message}>
+              <Input {...form.register("registrationNumber")} placeholder="e.g. LEA-4211" />
+            </FormField>
+          </div>
+          <div className="sm:col-span-2">
+            <FormField label="Vehicle (optional)">
+              <Input {...form.register("vehicleDescription")} placeholder="e.g. Toyota Hiace 2019, 14-seater" />
+            </FormField>
+          </div>
+
+          <div className="sm:col-span-2">
+            <FormField label="Purpose" error={form.formState.errors.purpose?.message}>
+              <Input {...form.register("purpose")} placeholder="e.g. Staff pick & drop" />
+            </FormField>
+          </div>
+          <div className="sm:col-span-2">
             <FormField label="Department (optional)">
               <Select
                 value={values.department || NONE}
@@ -341,36 +290,123 @@ export function RentalFormDialog({ open, onOpenChange, rental }: RentalFormDialo
                 </SelectContent>
               </Select>
             </FormField>
+          </div>
+          <div className="sm:col-span-2">
             <FormField label="Destination (optional)">
               <Input {...form.register("destination")} placeholder="e.g. Islamabad" />
             </FormField>
           </div>
 
-          <FormField label="Vehicle (optional)" hint="As the hire company describes it">
-            <Input {...form.register("vehicleDescription")} placeholder="e.g. Toyota Hiace 2019, 14-seater" />
-          </FormField>
-
-          <FormField label="Fuel Paid By (optional)">
-            <Select
-              value={values.fuelPaidBy || NONE}
-              onValueChange={(v) => form.setValue("fuelPaidBy", v === NONE ? "" : v)}
+          <div className="sm:col-span-2">
+            <FormField
+              label={isDaily ? "Rate Per Day (PKR)" : "Total Rent (PKR)"}
+              error={form.formState.errors.rate?.message}
             >
-              <SelectTrigger>
-                <SelectValue placeholder="Not recorded" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={NONE}>Not recorded</SelectItem>
-                <SelectItem value="vendor">Vendor</SelectItem>
-                <SelectItem value="company">Company</SelectItem>
-              </SelectContent>
-            </Select>
-          </FormField>
+              <Input type="number" min="1" step="0.01" {...form.register("rate")} />
+            </FormField>
+          </div>
+          <div className="sm:col-span-2">
+            <FormField label={isDaily ? "Start Date" : "Date"} error={form.formState.errors.startDate?.message}>
+              <Input type="date" {...form.register("startDate")} />
+            </FormField>
+          </div>
+          <div className="sm:col-span-2">
+            <FormField
+              label="End Date (optional)"
+              error={form.formState.errors.endDate?.message}
+              hint={isDaily ? "Blank while still running" : "Only for a multi-day run"}
+            >
+              <Input type="date" {...form.register("endDate")} />
+            </FormField>
+          </div>
 
-          <FormField label="Remarks (optional)">
-            <Input {...form.register("remarks")} />
-          </FormField>
+          {values.withDriver === "yes" ? (
+            <>
+              <div className="sm:col-span-2">
+                <FormField label="Driver Name (optional)">
+                  <Input {...form.register("vendorDriverName")} placeholder="The vendor's driver" />
+                </FormField>
+              </div>
+              <div className="sm:col-span-2">
+                <FormField label="Driver Mobile (optional)">
+                  <Input {...form.register("vendorDriverMobile")} placeholder="e.g. 0300-1234567" />
+                </FormField>
+              </div>
+            </>
+          ) : (
+            <div className="sm:col-span-4">
+              <FormField label="Our Driver (optional)">
+                <Select
+                  value={values.driverId || NONE}
+                  onValueChange={(v) => form.setValue("driverId", v === NONE ? "" : v)}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="Whoever is free that day" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={NONE}>Not recorded / varies</SelectItem>
+                    {drivers.map((d) => (
+                      <SelectItem key={d.id} value={d.id}>
+                        {d.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </FormField>
+            </div>
+          )}
+          <div className="sm:col-span-2">
+            <FormField label="Fuel Paid By (optional)">
+              <Select
+                value={values.fuelPaidBy || NONE}
+                onValueChange={(v) => form.setValue("fuelPaidBy", v === NONE ? "" : v)}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Not recorded" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE}>Not recorded</SelectItem>
+                  <SelectItem value="vendor">Vendor</SelectItem>
+                  <SelectItem value="company">Company</SelectItem>
+                </SelectContent>
+              </Select>
+            </FormField>
+          </div>
 
-          <DialogFooter>
+          {isDaily && (
+            <div className="sm:col-span-3">
+              <FormField label="Days It Runs (optional)" hint="Leave all unpicked to charge every day">
+                <div className="flex flex-wrap gap-1.5">
+                  {WEEKDAYS.map((day) => {
+                    const active = values.operatingWeekdays.includes(day.value);
+                    return (
+                      <button
+                        type="button"
+                        key={day.value}
+                        onClick={() => toggleWeekday(day.value)}
+                        aria-pressed={active}
+                        className={cn(
+                          "h-9 w-11 rounded-md border text-xs font-medium transition-colors",
+                          active
+                            ? "border-primary bg-primary/10 text-primary"
+                            : "border-input text-muted-foreground hover:border-primary/40 hover:bg-muted",
+                        )}
+                      >
+                        {day.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </FormField>
+            </div>
+          )}
+          <div className={isDaily ? "sm:col-span-3" : "sm:col-span-6"}>
+            <FormField label="Remarks (optional)">
+              <Input {...form.register("remarks")} />
+            </FormField>
+          </div>
+
+          <DialogFooter className="sm:col-span-6">
             <Button type="submit" loading={createRental.isPending || updateRental.isPending} loadingText="Saving…">
               {rental ? "Save Changes" : "Record Rental"}
             </Button>
